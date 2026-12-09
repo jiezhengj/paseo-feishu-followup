@@ -1,0 +1,65 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DEFAULT_SETTINGS } from "../shared/settings.ts";
+import type { FeishuSettingsValues } from "../shared/settings.ts";
+import type { FeishuFollowup, RawLarkMessage } from "../shared/types.ts";
+
+export function settings(overrides: Partial<FeishuSettingsValues> = {}): FeishuSettingsValues {
+  return { ...DEFAULT_SETTINGS, ...overrides };
+}
+
+export function message(overrides: Partial<RawLarkMessage> = {}): RawLarkMessage {
+  return {
+    messageId: "om_default",
+    chatId: "oc_chat",
+    chatType: "group",
+    chatName: "项目群",
+    senderId: "ou_sender",
+    senderName: "同事",
+    senderType: "user",
+    isBot: false,
+    content: "收到，稍后处理",
+    msgType: "text",
+    createTime: "2026-01-01 10:00",
+    threadId: "omt_thread",
+    deleted: false,
+    appLink: "https://example.com/message/om_default",
+    ...overrides,
+  };
+}
+
+export function followup(overrides: Partial<FeishuFollowup> = {}): FeishuFollowup {
+  return {
+    id: "followup_1",
+    label: "等待回复",
+    chatId: "oc_chat",
+    chatName: "项目群",
+    chatType: "group",
+    threadId: "omt_thread",
+    baselineMessageIds: ["om_baseline"],
+    seenMessageIds: [],
+    targetAgentId: "agent_target",
+    targetWorkspaceId: "",
+    targetSource: "caller",
+    createdAt: 1_000_000,
+    updatedAt: 1_000_000,
+    lastReplyAt: null,
+    replyCount: 0,
+    status: "active",
+    timeoutNotifiedAt: null,
+    closedAt: null,
+    ...overrides,
+  };
+}
+
+export async function tempDir(prefix = "paseo-feishu-test-"): Promise<{
+  dir: string;
+  cleanup(): Promise<void>;
+}> {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  return {
+    dir,
+    cleanup: () => rm(dir, { recursive: true, force: true }),
+  };
+}

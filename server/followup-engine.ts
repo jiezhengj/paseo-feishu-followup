@@ -1,0 +1,309 @@
+import type { FeishuSettingsValues } from "../shared/settings.ts";
+import type { FeishuFollowup, RawLarkMessage } from "../shared/types.ts";
+import type { LarkClient } from "./lark-client.ts";
+import { isQuietHours } from "./quiet-hours.ts";
+import type { FeishuStore } from "./store.ts";
+
+/** Whether a follow-up scan is worth scheduling at all. Zero active follow-ups means zero requests. */
+export function shouldPollFollowups(settings: FeishuSettingsValues, activeCount: number): boolean {
+  if (!settings.followupEnabled) return false;
+  return activeCount > 0;
+}
+
+export function isOwnMessage(message: RawLarkMessage, myOpenId: string): boolean {
+  const openId = myOpenId.trim();
+  return openId !== "" && message.senderId === openId;
+}
+
+export function matchesFollowup(message: RawLarkMessage, followup: FeishuFollowup): boolean {
+  if (followup.threadId && message.threadId !== followup.threadId) return false;
+  return true;
+}
+
+export function selectNewReplies(
+  messages: readonly RawLarkMessage[],
+  followup: FeishuFollowup,
+  myOpenId: string,
+): RawLarkMessage[] {
+  const known = new Set([...followup.baselineMessageIds, ...followup.seenMessageIds]);
+  const own = myOpenId.trim();
+  return messages.filter((message) => {
+    if (message.deleted) return false;
+    if (message.messageId === "" || known.has(message.messageId)) return false;
+    if (own !== "" && message.senderId === own) return false;
+    return matchesFollowup(message, followup);
+  });
+}
+
+export function isFollowupTimedOut(
+  followup: FeishuFollowup,
+  now: number,
+  timeoutHours: number,
+  enabled: boolean,
+): boolean {
+  if (!enabled) return false;
+  if (followup.status !== "active") return false;
+  if (followup.timeoutNotifiedAt !== null) return false;
+  const since = followup.lastReplyAt ?? followup.createdAt;
+  if (!Number.isFinite(since) || since <= 0) return false;
+  return now - since >= timeoutHours * 60 * 60 * 1000;
+}
+
+export function formatAge(from: number, now: number): string {
+  const minutes = Math.max(0, Math.round((now - from) / 60_000));
+  if (minutes < 60) return `${minutes} 分钟`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `${hours} 小时`;
+  return `${Math.round(hours / 24)} 天`;
+}
+
+export function buildReplyWakeText(
+  followup: FeishuFollowup,
+  replies: readonly RawLarkMessage[],
+  now: number,
+): string {
+  const where = followup.chatName || followup.chatId;
+  const preview = replies
+    .slice(0, 5)
+    .map((reply) => {
+      const sender = reply.senderName || reply.senderId || "未知成员";
+      const body = reply.content.replace(/\s+/g, " ").slice(0, 200);
+      return `- ${sender}：${body}`;
+    })
+    .join("\n");
+  const extra = replies.length > 5 ? `\n- 另有 ${replies.length - 5} 条新回复` : "";
+  return [
+    `飞书跟进「${followup.label}」在「${where}」收到 ${replies.length} 条新回复（跟进已持续 ${formatAge(followup.createdAt, now)}）。`,
+    preview + extra,
+    "请判断是否需要回复或继续处理。该跟进会继续监听，处理完可以关闭它。",
+  ].join("\n\n");
+}
+
+export function buildTimeoutWakeText(followup: FeishuFollowup, timeoutHours: number): string {
+  const where = followup.chatName || followup.chatId;
+  return [
+    `飞书跟进「${followup.label}」在「${where}」已经 ${timeoutHours} 小时没有收到新回复。`,
+    "这可能意味着对方还在处理，也可能被遗漏。请决定是否催办、换个方式联系，或者直接关闭这个跟进。",
+  ].join("\n\n");
+}
+
+export interface FollowupEngineDeps {
+  store: FeishuStore;
+  getSettings: () => Promise<FeishuSettingsValues>;
+  getClient: (settings: FeishuSettingsValues) => LarkClient;
+  wake: (agentId: string, text: string) => Promise<unknown>;
+  log: (message: string, error?: unknown) => void;
+  now?: () => number;
+  maxChatsPerTick?: number;
+}
+
+/**
+ * Watches follow-ups. A tick only runs when the feature is enabled and at least
+ * one follow-up is active, so an unused plugin makes no lark-cli calls.
+ */
+export class FollowupEngine {
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private polling = false;
+  private stopped = false;
+
+  private readonly deps: FollowupEngineDeps;
+
+  constructor(deps: FollowupEngineDeps) {
+    this.deps = deps;
+  }
+
+  private now(): number {
+    return this.deps.now ? this.deps.now() : Date.now();
+  }
+
+  isScheduled(): boolean {
+    return this.timer !== null;
+  }
+
+  start(): void {
+    this.stopped = false;
+    void this.sync();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.clearTimer();
+  }
+
+  private clearTimer(): void {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+
+  /** Re-reads settings and decides whether a timer should exist. */
+  async sync(): Promise<void> {
+    this.clearTimer();
+    if (this.stopped) return;
+    try {
+      await this.deps.store.load();
+      const settings = await this.deps.getSettings();
+      const active = this.deps.store.snapshot().followups.filter((item) => item.status === "active");
+      if (!shouldPollFollowups(settings, active.length)) return;
+      this.schedule(settings.followupPollIntervalSeconds * 1000);
+    } catch (error) {
+      this.deps.log("读取跟进配置失败", error);
+    }
+  }
+
+  private schedule(delayMs: number): void {
+    if (this.stopped || this.timer) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      void this.pollOnce()
+        .catch((error) => this.deps.log("跟进轮询失败", error))
+        .finally(() => {
+          void this.sync();
+        });
+    }, Math.max(1000, delayMs));
+    this.timer.unref?.();
+  }
+
+  /** One scan. Exposed so tests and the manual refresh action can drive it directly. */
+  async pollOnce(): Promise<void> {
+    if (this.polling) return;
+    this.polling = true;
+    try {
+      await this.deps.store.load();
+      const settings = await this.deps.getSettings();
+      const state = this.deps.store.snapshot();
+      const active = state.followups.filter((item) => item.status === "active");
+      if (!shouldPollFollowups(settings, active.length)) return;
+      if (
+        settings.quietHoursEnabled &&
+        settings.quietHoursPauseFollowup &&
+        isQuietHours(this.now(), settings.quietHoursStart, settings.quietHoursEnd)
+      ) {
+        return;
+      }
+
+      const now = this.now();
+      const client = this.deps.getClient(settings);
+      const myOpenId = await this.resolveOpenId(client, settings, state.meta.myOpenId);
+
+      await this.handleTimeouts(client, settings, now);
+
+      const remaining = this.deps.store
+        .snapshot()
+        .followups.filter((item) => item.status === "active");
+      if (remaining.length === 0) return;
+
+      const byChat = new Map<string, FeishuFollowup[]>();
+      for (const followup of remaining) {
+        const list = byChat.get(followup.chatId) ?? [];
+        list.push(followup);
+        byChat.set(followup.chatId, list);
+      }
+
+      const maxChats = this.deps.maxChatsPerTick ?? 10;
+      let checked = 0;
+      for (const [chatId, followups] of byChat) {
+        if (checked >= maxChats) break;
+        checked += 1;
+        let messages: RawLarkMessage[];
+        try {
+          messages = await client.listChatMessages({ chatId, pageSize: 50, order: "desc" });
+        } catch (error) {
+          this.deps.log(`拉取会话 ${chatId} 消息失败`, error);
+          continue;
+        }
+
+        for (const followup of followups) {
+          const replies = selectNewReplies(messages, followup, myOpenId);
+          if (replies.length === 0) continue;
+          try {
+            await this.deps.wake(followup.targetAgentId, buildReplyWakeText(followup, replies, now));
+          } catch (error) {
+            this.deps.log(`唤醒会话 ${followup.targetAgentId} 失败`, error);
+            continue;
+          }
+          await this.markReplies(followup.id, replies, now);
+        }
+      }
+
+      await this.deps.store.update((draft) => {
+        draft.cursors.followup = now;
+      });
+    } finally {
+      this.polling = false;
+    }
+  }
+
+  private async resolveOpenId(
+    client: LarkClient,
+    settings: FeishuSettingsValues,
+    cached: string,
+  ): Promise<string> {
+    if (cached.trim()) return cached.trim();
+    try {
+      const identity = await client.whoami();
+      const openId = identity.openId.trim();
+      if (openId) {
+        await this.deps.store.update((draft) => {
+          draft.meta.myOpenId = openId;
+          draft.meta.myName = identity.userName;
+        });
+      }
+      return openId;
+    } catch (error) {
+      this.deps.log(`读取飞书身份失败（profile=${settings.larkProfile || "默认"}）`, error);
+      return "";
+    }
+  }
+
+  private async handleTimeouts(
+    client: LarkClient,
+    settings: FeishuSettingsValues,
+    now: number,
+  ): Promise<void> {
+    void client;
+    const candidates = this.deps.store
+      .snapshot()
+      .followups.filter((item) =>
+        isFollowupTimedOut(item, now, settings.followupTimeoutHours, settings.followupTimeoutEnabled),
+      );
+
+    for (const followup of candidates) {
+      try {
+        await this.deps.wake(
+          followup.targetAgentId,
+          buildTimeoutWakeText(followup, settings.followupTimeoutHours),
+        );
+      } catch (error) {
+        this.deps.log(`发送跟进超时提醒失败：${followup.id}`, error);
+        continue;
+      }
+      await this.deps.store.update((draft) => {
+        const target = draft.followups.find((item) => item.id === followup.id);
+        if (!target) return;
+        target.status = "timed_out";
+        target.timeoutNotifiedAt = now;
+        target.updatedAt = now;
+      });
+    }
+  }
+
+  private async markReplies(
+    followupId: string,
+    replies: readonly RawLarkMessage[],
+    now: number,
+  ): Promise<void> {
+    const ids = replies.map((reply) => reply.messageId);
+    await this.deps.store.update((draft) => {
+      const target = draft.followups.find((item) => item.id === followupId);
+      if (target) {
+        target.seenMessageIds = [...new Set([...target.seenMessageIds, ...ids])].slice(-200);
+        target.replyCount += replies.length;
+        target.lastReplyAt = now;
+        target.updatedAt = now;
+      }
+      draft.seenMessageIds = [...new Set([...draft.seenMessageIds, ...ids])].slice(-3000);
+    });
+  }
+}

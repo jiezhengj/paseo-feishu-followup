@@ -1,0 +1,165 @@
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const chatKindSchema = z.enum(["p2p", "group", "unknown"]);
+export const followupStatusSchema = z.enum(["active", "timed_out", "closed"]);
+export const inboxPrioritySchema = z.enum(["high", "medium"]);
+export const inboxStatusSchema = z.enum(["new", "done", "ignored"]);
+
+export const followupSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  chatId: z.string(),
+  chatName: z.string(),
+  chatType: chatKindSchema,
+  threadId: z.string(),
+  targetAgentId: z.string(),
+  targetWorkspaceId: z.string(),
+  targetSource: z.string(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  lastReplyAt: z.number().nullable(),
+  replyCount: z.number(),
+  status: followupStatusSchema,
+  timeoutNotifiedAt: z.number().nullable(),
+  closedAt: z.number().nullable(),
+});
+
+export const inboxItemSchema = z.object({
+  messageId: z.string(),
+  chatId: z.string(),
+  chatType: chatKindSchema,
+  chatName: z.string(),
+  senderId: z.string(),
+  senderName: z.string(),
+  content: z.string(),
+  seenAt: z.number(),
+  priority: inboxPrioritySchema,
+  status: inboxStatusSchema,
+  isMention: z.boolean(),
+  appLink: z.string(),
+  dispatchedAt: z.number().nullable(),
+  dispatchedAgentId: z.string(),
+  triagedAt: z.number().nullable(),
+});
+
+export const connectionSchema = z.object({
+  status: z.enum(["unknown", "ready", "error"]),
+  message: z.string(),
+  userName: z.string(),
+  openId: z.string(),
+  profile: z.string(),
+  brand: z.string(),
+  checkedAt: z.number(),
+});
+
+export const publicStateSchema = z.object({
+  followups: z.array(followupSchema),
+  inboxItems: z.array(inboxItemSchema),
+  connection: connectionSchema,
+  counts: z.object({
+    activeFollowups: z.number(),
+    newInbox: z.number(),
+    totalInbox: z.number(),
+  }),
+  followupScanAt: z.number(),
+  inboxScanAt: z.number(),
+  followupEnabled: z.boolean(),
+  inboxEnabled: z.boolean(),
+  quietHours: z.object({
+    enabled: z.boolean(),
+    active: z.boolean(),
+    start: z.string(),
+    end: z.string(),
+  }),
+});
+
+export type PublicFollowup = z.infer<typeof followupSchema>;
+export type PublicInboxItem = z.infer<typeof inboxItemSchema>;
+export type PublicState = z.infer<typeof publicStateSchema>;
+
+export const testConnectionResultSchema = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  userName: z.string(),
+  openId: z.string(),
+  profile: z.string(),
+  brand: z.string(),
+  tokenStatus: z.string(),
+});
+
+export const actionResultSchema = z.object({
+  ok: z.boolean(),
+  message: z.string(),
+  state: publicStateSchema,
+});
+
+export const getState = defineRpc({
+  name: "feishu-followup.get-state",
+  input: z.object({}),
+  output: publicStateSchema,
+});
+
+export const testConnection = defineRpc({
+  name: "feishu-followup.test-connection",
+  input: z.object({
+    larkCliPath: z.string().optional(),
+    larkProfile: z.string().optional(),
+  }),
+  output: testConnectionResultSchema,
+});
+
+export const refreshNow = defineRpc({
+  name: "feishu-followup.refresh-now",
+  input: z.object({ scope: z.enum(["all", "followup", "inbox"]).default("all") }),
+  output: actionResultSchema,
+});
+
+export const closeFollowup = defineRpc({
+  name: "feishu-followup.close-followup",
+  input: z.object({ id: z.string().min(1) }),
+  output: actionResultSchema,
+});
+
+export const deleteFollowup = defineRpc({
+  name: "feishu-followup.delete-followup",
+  input: z.object({ id: z.string().min(1) }),
+  output: actionResultSchema,
+});
+
+export const markInboxItem = defineRpc({
+  name: "feishu-followup.mark-inbox-item",
+  input: z.object({ messageId: z.string().min(1), status: z.enum(["new", "done", "ignored"]) }),
+  output: actionResultSchema,
+});
+
+export const dispatchInboxToAgent = defineRpc({
+  name: "feishu-followup.dispatch-inbox-to-agent",
+  input: z.object({ messageIds: z.array(z.string().min(1)).min(1).max(50), agentId: z.string().min(1) }),
+  output: actionResultSchema,
+});
+
+export const dispatchInboxToNewAgent = defineRpc({
+  name: "feishu-followup.dispatch-inbox-to-new-agent",
+  input: z.object({
+    messageIds: z.array(z.string().min(1)).min(1).max(50),
+    workspaceId: z.string().min(1),
+    provider: z.string().default(""),
+  }),
+  output: actionResultSchema,
+});
+
+export const runAiTriage = defineRpc({
+  name: "feishu-followup.run-ai-triage",
+  input: z.object({
+    agentId: z.string().optional(),
+    workspaceId: z.string().optional(),
+  }),
+  output: actionResultSchema,
+});
+
+export const stateStream = defineSubscription({
+  name: "feishu-followup.state-stream",
+  input: z.object({}),
+  event: publicStateSchema,
+});

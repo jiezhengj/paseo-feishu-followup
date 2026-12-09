@@ -1,0 +1,64 @@
+import { defineSettings } from "@getpaseo/plugin";
+import { z } from "zod";
+
+/**
+ * Everything the plugin can be told to do lives here, so the settings screen and
+ * the server side always agree on defaults and bounds.
+ *
+ * `larkProfile` is empty by default: an empty profile means the lark-cli call is
+ * made without `--profile`, which uses whatever default profile the machine has.
+ */
+export const feishuSettingsSchema = z.object({
+  // 飞书连接
+  larkCliPath: z.string().default("lark-cli"),
+  larkProfile: z.string().default(""),
+
+  // 定向跟进
+  followupEnabled: z.boolean().default(true),
+  followupPollIntervalSeconds: z.number().int().min(15).max(3600).default(60),
+  followupTimeoutEnabled: z.boolean().default(true),
+  followupTimeoutHours: z.number().int().min(1).max(720).default(72),
+
+  // 被动收件箱
+  inboxEnabled: z.boolean().default(true),
+  inboxPollIntervalSeconds: z.number().int().min(30).max(3600).default(180),
+  inboxIncludeP2p: z.boolean().default(true),
+  inboxIncludeMentions: z.boolean().default(true),
+  inboxFilterBots: z.boolean().default(true),
+  inboxRetentionDays: z.number().int().min(1).max(90).default(7),
+  inboxAutoTriageEnabled: z.boolean().default(false),
+  inboxAutoTriageTargetAgentId: z.string().default(""),
+  inboxAutoTriageWorkspaceId: z.string().default(""),
+
+  // 免打扰
+  quietHoursEnabled: z.boolean().default(false),
+  quietHoursStart: z.string().default("22:00"),
+  quietHoursEnd: z.string().default("09:00"),
+  quietHoursPauseFollowup: z.boolean().default(false),
+});
+
+export type FeishuSettingsValues = z.infer<typeof feishuSettingsSchema>;
+
+export const feishuSettings = defineSettings({
+  id: "feishu-followup",
+  scope: "host",
+  version: 1,
+  schema: feishuSettingsSchema,
+});
+
+export const DEFAULT_SETTINGS: FeishuSettingsValues = feishuSettingsSchema.parse({});
+
+export const LIMITS = {
+  followupPollIntervalSeconds: { min: 15, max: 3600 },
+  followupTimeoutHours: { min: 1, max: 720 },
+  inboxPollIntervalSeconds: { min: 30, max: 3600 },
+  inboxRetentionDays: { min: 1, max: 90 },
+} as const;
+
+export function clampInteger(value: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  const rounded = Math.round(value);
+  if (rounded < min) return min;
+  if (rounded > max) return max;
+  return rounded;
+}

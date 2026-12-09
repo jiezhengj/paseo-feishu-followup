@@ -1,0 +1,113 @@
+一个面向 [Paseo](https://github.com/getpaseo/paseo) 的开源插件：让 Agent 跟踪飞书 / Lark 里的定向回复并在原会话自动唤醒，同时把私聊与群里 @我 的消息汇总到 Paseo 侧边栏收件箱。
+
+插件只调用官方 `lark-cli` 的只读命令，固定使用用户身份，不注册机器人，不代发任何飞书消息。
+
+# 功能
+
+- 定向跟进：Agent 用工具登记一个群聊、私聊或话题，有新回复时自动唤醒目标会话，支持超时提醒。
+- 被动收件箱：按间隔收集私聊与群 @我 消息，区分优先级，可标记已办、忽略、派给已有会话或新建会话。
+- 可控开销：没有进行中的跟进时不排定时器、不发请求；收件箱可整体关闭。
+- 免打扰：支持同一天和跨午夜的时段，可选择同时暂停跟进检查。
+- 全中文原生界面：收件箱、跟进列表、设置页都使用 React Native 原语，跟随 Paseo 主题与紧凑布局。
+
+# 安装
+
+```bash
+# 1. 安装官方 CLI 并完成用户登录
+npm install -g @larksuite/lark-cli
+lark-cli auth login --as user
+
+# 2. 安装插件（把路径换成本仓库目录）
+paseo plugin add /path/to/paseo-feishu-followup
+
+# 3. 让 Paseo 加载插件
+paseo reload
+```
+
+安装后在 Paseo 的插件设置中找到「飞书跟进与收件箱」，点击「测试连接」确认 `whoami` 返回的用户名与 open_id。
+
+# 配置
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `larkCliPath` | `lark-cli` | `lark-cli` 可执行文件路径 |
+| `larkProfile` | 空 | 空表示不传 `--profile`，使用本机默认配置 |
+| `followupEnabled` | `true` | 是否启用定向跟进 |
+| `followupPollIntervalSeconds` | `60` | 跟进检查间隔，15 到 3600 秒 |
+| `followupTimeoutEnabled` | `true` | 是否在长时间无回复时提醒一次 |
+| `followupTimeoutHours` | `72` | 超时时长，1 到 720 小时 |
+| `inboxEnabled` | `true` | 是否启用收件箱 |
+| `inboxPollIntervalSeconds` | `180` | 收件箱检查间隔，30 到 3600 秒 |
+| `inboxIncludeP2p` | `true` | 是否收集私聊 |
+| `inboxIncludeMentions` | `true` | 是否收集群里 @我 |
+| `inboxFilterBots` | `true` | 是否过滤机器人消息 |
+| `inboxRetentionDays` | `7` | 收件箱保留天数，1 到 90 天 |
+| `inboxAutoTriageEnabled` | `false` | 是否对新高优消息自动分诊 |
+| `inboxAutoTriageTargetAgentId` | 空 | 自动分诊投递到的已有会话；手动梳理未配置时会弹出选择器 |
+| `inboxAutoTriageWorkspaceId` | 空 | 没有指定会话时，在该工作区新建会话 |
+| `quietHoursEnabled` | `false` | 是否启用免打扰 |
+| `quietHoursStart` | `22:00` | 免打扰开始时间，HH:mm |
+| `quietHoursEnd` | `09:00` | 免打扰结束时间，HH:mm |
+| `quietHoursPauseFollowup` | `false` | 免打扰期间是否同时暂停跟进 |
+
+所有设置都保存在 Paseo 的插件设置里，可随时在设置页修改。
+
+# 使用
+
+在任意 Agent 会话里直接说：
+
+- 「帮我盯着这个飞书群，有新回复就告诉我」
+- 「看看飞书收件箱里有什么需要处理的」
+- 「把这条私聊派给负责交付的会话」
+
+Agent 会调用插件注入的四个工具：
+
+| 工具 | 作用 |
+| --- | --- |
+| `watch_feishu_followup` | 登记一个会话或话题的跟进，可指定目标会话 |
+| `close_feishu_followup` | 关闭一条跟进 |
+| `list_feishu_followups` | 列出进行中或历史跟进 |
+| `list_feishu_inbox` | 查看收件箱条目 |
+
+也可以打开侧边栏的「飞书跟进」页面手动操作：刷新、筛选、标为已办或忽略、派给已有会话、新建会话、跳转原会话、结束跟进。
+
+# 权限与隐私
+
+- 只使用 `lark-cli` 的用户态只读命令：`whoami`、`im +chat-messages-list`、`im +messages-search`、`im +messages-read-status`。
+- 不发送、回复、撤回或删除飞书消息。
+- 不读取通讯录、日历、文档或云盘。
+- 跟进、收件箱条目、游标和已见消息 id 保存在本机 `Paseo 数据目录/plugin-data/paseo-feishu-followup/state.json`，文件权限为 `0600`。
+- 插件日志只包含会话 id 和错误原因，不记录完整消息正文。
+- 唤醒会话时，回复摘要会进入对应的 Paseo 会话，受该会话的模型与日志策略约束。
+
+# 开发
+
+```bash
+npm install
+npm run check      # tsc --noEmit + node --test
+npm run smoke      # 只读冒烟，可加 -- --profile <name>
+```
+
+目录结构：
+
+```
+paseo-plugin.json      插件清单
+index.server.ts        Server 入口：设置、RPC、订阅、Agent 工具注入
+index.client.tsx       Client 入口：屏幕、侧边栏项、设置页
+client/                React Native 界面与格式化函数
+server/                lark-cli 封装、跟进引擎、收件箱引擎、持久化
+shared/                设置 schema、数据契约、类型
+test/                  单元测试
+scripts/               只读冒烟脚本
+docs/                  跨 Harness 移植文档
+```
+
+跨 Harness 移植说明见 [`docs/CROSS_HARNESS_GUIDE.md`](docs/CROSS_HARNESS_GUIDE.md)。
+
+# English
+
+`paseo-feishu-followup` is an open source Paseo plugin that watches Feishu / Lark conversations through the official `lark-cli`, wakes the originating Paseo agent when a tracked conversation gets a reply, and keeps a configurable inbox for direct messages and group mentions. It only reads messages with a user identity, never sends anything on your behalf, and stores all state locally under the Paseo plugin data directory.
+
+# License
+
+MIT

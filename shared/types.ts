@@ -1,0 +1,103 @@
+/** Result of saving the settings form, kept generic-free for the client bundle. */
+export type SettingsSaveResult = Promise<boolean>;
+
+/** Resolves to whether the action actually succeeded. */
+export type ActionOutcome = Promise<boolean>;
+
+/** Plain data the plugin persists. No dates as Date objects: everything is epoch milliseconds. */
+
+export type ChatKind = "p2p" | "group" | "unknown";
+
+export interface RawLarkMessage {
+  messageId: string;
+  chatId: string;
+  chatType: ChatKind;
+  chatName: string;
+  senderId: string;
+  senderName: string;
+  senderType: string;
+  isBot: boolean;
+  content: string;
+  msgType: string;
+  createTime: string;
+  threadId: string;
+  deleted: boolean;
+  appLink: string;
+}
+
+export type FollowupStatus = "active" | "timed_out" | "closed";
+
+export interface FeishuFollowup {
+  id: string;
+  label: string;
+  chatId: string;
+  chatName: string;
+  chatType: ChatKind;
+  threadId: string;
+  /** Message ids that existed when the follow-up was created. */
+  baselineMessageIds: string[];
+  /** Reply message ids already reported to the target agent. */
+  seenMessageIds: string[];
+  targetAgentId: string;
+  targetWorkspaceId: string;
+  targetSource: string;
+  createdAt: number;
+  updatedAt: number;
+  lastReplyAt: number | null;
+  replyCount: number;
+  status: FollowupStatus;
+  timeoutNotifiedAt: number | null;
+  closedAt: number | null;
+}
+
+export type InboxPriority = "high" | "medium";
+export type InboxStatus = "new" | "done" | "ignored";
+
+export interface InboxItem {
+  messageId: string;
+  chatId: string;
+  chatType: ChatKind;
+  chatName: string;
+  threadId: string;
+  senderId: string;
+  senderName: string;
+  content: string;
+  /** Feishu display time, kept as text so it survives restarts unchanged. */
+  createTime: string;
+  /** When this plugin first saw the message. */
+  seenAt: number;
+  priority: InboxPriority;
+  status: InboxStatus;
+  isMention: boolean;
+  appLink: string;
+  dispatchedAt: number | null;
+  dispatchedAgentId: string;
+  triagedAt: number | null;
+}
+
+export interface ConnectionState {
+  status: "unknown" | "ready" | "error";
+  message: string;
+  userName: string;
+  openId: string;
+  profile: string;
+  brand: string;
+  checkedAt: number;
+}
+
+export interface StoreMeta {
+  myOpenId: string;
+  myName: string;
+  updatedAt: number;
+}
+
+export interface StoredState {
+  version: 1;
+  followups: FeishuFollowup[];
+  inboxItems: InboxItem[];
+  /** Global cap on message ids already reported, to avoid re-reporting after restarts. */
+  seenMessageIds: string[];
+  /** Epoch milliseconds of the last successful scan per scan key (followup, inbox). */
+  cursors: Record<string, number>;
+  meta: StoreMeta;
+}

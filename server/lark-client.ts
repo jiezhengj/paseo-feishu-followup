@@ -1,0 +1,320 @@
+import { execFile } from "node:child_process";
+import type { ChatKind, RawLarkMessage } from "../shared/types.ts";
+
+/**
+ * A thin, read-only wrapper over the official `lark-cli`.
+ *
+ * Every call runs through `execFile` with an argument array, so no shell ever
+ * parses a chat name, a search query or a profile name. The plugin never sends
+ * a Feishu message itself: only reads.
+ */
+
+export interface LarkRunnerResult {
+  stdout: string;
+  stderr: string;
+}
+
+export type LarkRunner = (
+  command: string,
+  args: readonly string[],
+  options: { timeoutMs: number },
+) => Promise<LarkRunnerResult>;
+
+export const DEFAULT_LARK_TIMEOUT_MS = 25_000;
+
+export function createExecFileRunner(): LarkRunner {
+  return (command, args, options) =>
+    new Promise((resolve, reject) => {
+      execFile(
+        command,
+        [...args],
+        { timeout: options.timeoutMs, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" },
+        (error, stdout, stderr) => {
+          if (error) {
+            const detail = String(stderr ?? "").trim() || error.message;
+            const wrapped = new Error(`${command} failed: ${detail.slice(0, 600)}`);
+            wrapped.name = error.name === "AbortError" ? "AbortError" : "LarkCliError";
+            reject(wrapped);
+            return;
+          }
+          resolve({ stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+        },
+      );
+    });
+}
+
+export interface LarkClientConfig {
+  cliPath: string;
+  /** Empty means the call carries no `--profile` and lark-cli uses its default profile. */
+  profile: string;
+  runner?: LarkRunner;
+  timeoutMs?: number;
+}
+
+export interface LarkIdentity {
+  profile: string;
+  appId: string;
+  brand: string;
+  identity: string;
+  tokenStatus: string;
+  userName: string;
+  openId: string;
+}
+
+export interface ListChatMessagesInput {
+  chatId?: string;
+  userId?: string;
+  startTime?: number;
+  endTime?: number;
+  pageSize?: number;
+  order?: "asc" | "desc";
+}
+
+export interface SearchMessagesInput {
+  query?: string;
+  chatType?: "p2p" | "group";
+  isAtMe?: boolean;
+  startTime?: number;
+  endTime?: number;
+  pageSize?: number;
+  excludeBotSender?: boolean;
+}
+
+export interface LarkClient {
+  whoami(): Promise<LarkIdentity>;
+  listChatMessages(input: ListChatMessagesInput): Promise<RawLarkMessage[]>;
+  searchMessages(input: SearchMessagesInput): Promise<RawLarkMessage[]>;
+  /** Returns null when the read-status endpoint is unavailable; callers must not depend on it. */
+  getMessagesReadStatus(messageIds: readonly string[]): Promise<Map<string, boolean> | null>;
+}
+
+function pad(value: number): string {
+  return value < 10 ? `0${value}` : String(value);
+}
+
+/** ISO 8601 with the machine's local offset, the format lark-cli accepts for search windows. */
+export function formatLarkTime(epochMs: number): string {
+  const date = new Date(epochMs);
+  if (Number.isNaN(date.getTime())) throw new Error(`Invalid timestamp: ${epochMs}`);
+  const offsetMinutes = -date.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? "+" : "-";
+  const absolute = Math.abs(offsetMinutes);
+  const offset = `${sign}${pad(Math.floor(absolute / 60))}:${pad(absolute % 60)}`;
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+    `T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}${offset}`
+  );
+}
+
+function extractJson(text: string): unknown {
+  const trimmed = text.trim();
+  if (!trimmed) throw new Error("lark-cli returned no output");
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(trimmed.slice(start, end + 1));
+      } catch {
+        // fall through to the shared error below
+      }
+    }
+    throw new Error(`lark-cli returned non-JSON output: ${trimmed.slice(0, 200)}`);
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function textOf(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value === null || value === undefined) return "";
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function readString(source: Record<string, unknown>, ...keys: string[]): string {
+  for (const key of keys) {
+    const value = source[key];
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  return "";
+}
+
+function unwrapEnvelope(parsed: unknown): unknown {
+  if (!isRecord(parsed)) return parsed;
+  if (parsed.ok === false) {
+    const error = isRecord(parsed.error) ? readString(parsed.error, "message", "msg") : "";
+    throw new Error(error || "lark-cli reported a failed call");
+  }
+  return "data" in parsed ? parsed.data : parsed;
+}
+
+function senderOf(raw: Record<string, unknown>): Record<string, unknown> {
+  return isRecord(raw.sender) ? raw.sender : {};
+}
+
+export function normalizeChatKind(raw: string | undefined, fallback: ChatKind = "unknown"): ChatKind {
+  const value = (raw ?? "").trim().toLowerCase();
+  if (value === "p2p" || value === "group") return value;
+  return fallback;
+}
+
+export function normalizeMessage(raw: unknown, chatTypeHint: ChatKind = "unknown"): RawLarkMessage | null {
+  if (!isRecord(raw)) return null;
+  const messageId = readString(raw, "message_id", "messageId", "id");
+  if (!messageId) return null;
+  const sender = senderOf(raw);
+  const senderType = readString(sender, "sender_type", "senderType");
+  const isAgent = sender.is_agent === true;
+  const chatId = readString(raw, "chat_id", "chatId");
+  const threadId = readString(raw, "thread_id", "threadId");
+  const chatType = normalizeChatKind(readString(raw, "chat_type", "chatType"), chatTypeHint);
+
+  return {
+    messageId,
+    chatId,
+    chatType,
+    chatName: readString(raw, "chat_name", "chatName", "chat_partner"),
+    senderId: readString(sender, "id", "open_id", "openId", "user_id"),
+    senderName: readString(sender, "name", "sender_name", "userName"),
+    senderType,
+    isBot: isAgent || (senderType !== "" && senderType !== "user"),
+    content: textOf(raw.content ?? raw.text ?? "").trim(),
+    msgType: readString(raw, "msg_type", "msgType"),
+    createTime: readString(raw, "create_time", "createTime"),
+    threadId,
+    deleted: raw.deleted === true,
+    appLink: readString(raw, "message_app_link", "app_link", "appLink"),
+  };
+}
+
+/** Flattens `thread_replies`, which lark-cli nests inside a thread root message. */
+export function normalizeMessages(value: unknown, chatTypeHint: ChatKind = "unknown"): RawLarkMessage[] {
+  const list = Array.isArray(value) ? value : [];
+  const result: RawLarkMessage[] = [];
+  const visit = (item: unknown) => {
+    const message = normalizeMessage(item, chatTypeHint);
+    if (!message) return;
+    result.push(message);
+    if (isRecord(item) && Array.isArray(item.thread_replies)) {
+      for (const reply of item.thread_replies) visit(reply);
+    }
+  };
+  for (const item of list) visit(item);
+  return result;
+}
+
+function chunk<T>(values: readonly T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let index = 0; index < values.length; index += size) {
+    chunks.push(values.slice(index, index + size) as T[]);
+  }
+  return chunks;
+}
+
+export function createLarkClient(config: LarkClientConfig): LarkClient {
+  const cliPath = (config.cliPath ?? "").trim() || "lark-cli";
+  const profile = (config.profile ?? "").trim();
+  const timeoutMs = config.timeoutMs ?? DEFAULT_LARK_TIMEOUT_MS;
+  const runner = config.runner ?? createExecFileRunner();
+
+  const baseArgs = (): string[] => {
+    const args: string[] = [];
+    if (profile) args.push("--profile", profile);
+    args.push("--as", "user");
+    return args;
+  };
+
+  const run = async (args: string[]): Promise<unknown> => {
+    const { stdout } = await runner(cliPath, args, { timeoutMs });
+    return unwrapEnvelope(extractJson(stdout));
+  };
+
+  const whoami = async (): Promise<LarkIdentity> => {
+    const data = await run([...baseArgs(), "whoami", "--json"]);
+    const record = isRecord(data) ? data : {};
+    const onBehalfOf = isRecord(record.onBehalfOf) ? record.onBehalfOf : {};
+    return {
+      profile: readString(record, "profile"),
+      appId: readString(record, "appId"),
+      brand: readString(record, "brand"),
+      identity: readString(record, "identity"),
+      tokenStatus: readString(record, "tokenStatus"),
+      userName: readString(onBehalfOf, "userName", "name"),
+      openId: readString(onBehalfOf, "openId", "open_id"),
+    };
+  };
+
+  const listChatMessages = async (input: ListChatMessagesInput): Promise<RawLarkMessage[]> => {
+    const chatId = (input.chatId ?? "").trim();
+    const userId = (input.userId ?? "").trim();
+    if (!chatId && !userId) throw new Error("listChatMessages needs chatId or userId");
+    const args = [...baseArgs(), "im", "+chat-messages-list"];
+    if (chatId) args.push("--chat-id", chatId);
+    else args.push("--user-id", userId);
+    if (input.startTime) args.push("--start", formatLarkTime(input.startTime));
+    if (input.endTime) args.push("--end", formatLarkTime(input.endTime));
+    args.push("--order", input.order ?? "desc");
+    args.push("--page-size", String(Math.min(Math.max(input.pageSize ?? 50, 1), 50)));
+    args.push("--no-reactions", "--format", "json");
+
+    const data = await run(args);
+    const record = isRecord(data) ? data : {};
+    return normalizeMessages(record.messages);
+  };
+
+  const searchMessages = async (input: SearchMessagesInput): Promise<RawLarkMessage[]> => {
+    const args = [...baseArgs(), "im", "+messages-search"];
+    const query = (input.query ?? "").trim();
+    if (query) args.push("--query", query);
+    if (input.chatType) args.push("--chat-type", input.chatType);
+    if (input.isAtMe) args.push("--is-at-me");
+    if (input.startTime) args.push("--start", formatLarkTime(input.startTime));
+    if (input.endTime) args.push("--end", formatLarkTime(input.endTime));
+    if (input.excludeBotSender) args.push("--exclude-sender-type", "bot");
+    args.push("--page-size", String(Math.min(Math.max(input.pageSize ?? 50, 1), 50)));
+    args.push("--no-reactions", "--format", "json");
+
+    const data = await run(args);
+    const record = isRecord(data) ? data : {};
+    return normalizeMessages(record.messages, input.chatType ?? "unknown");
+  };
+
+  const getMessagesReadStatus = async (messageIds: readonly string[]): Promise<Map<string, boolean> | null> => {
+    const ids = messageIds.map((id) => id.trim()).filter(Boolean);
+    if (ids.length === 0) return new Map();
+    const statuses = new Map<string, boolean>();
+    try {
+      for (const group of chunk(ids, 50)) {
+        const args = [
+          ...baseArgs(),
+          "im",
+          "+messages-read-status",
+          "--message-ids",
+          group.join(","),
+          "--json",
+        ];
+        const data = await run(args);
+        const record = isRecord(data) ? data : {};
+        const items = Array.isArray(record.items) ? record.items : [];
+        for (const item of items) {
+          if (!isRecord(item)) continue;
+          const id = readString(item, "message_id", "messageId");
+          if (id) statuses.set(id, item.is_read === true);
+        }
+      }
+      return statuses;
+    } catch {
+      return null;
+    }
+  };
+
+  return { whoami, listChatMessages, searchMessages, getMessagesReadStatus };
+}

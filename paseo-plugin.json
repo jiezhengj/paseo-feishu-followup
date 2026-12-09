@@ -1,0 +1,8 @@
+{
+  "id": "paseo-feishu-followup",
+  "name": "飞书跟进与收件箱",
+  "description": "通过官方 lark-cli 跟踪飞书/Lark 定向回复并在原会话自动唤醒，同时在 Paseo 侧边栏提供可配置的私聊与群@我收件箱。",
+  "icon": "assets/icon.png",
+  "media": ["assets/cover.png", "assets/workflow.png", "assets/demo.mp4"],
+  "requirements": { "paseo": ">=0.20.2" }
+}
