@@ -23,7 +23,7 @@ const SOURCE_LABEL: Record<TargetResolution["source"], string> = {
 
 export const FEISHU_SYSTEM_PROMPT = [
   "如果用户要你留意某个飞书群或私聊里的回复，用 watch_feishu_followup 建立跟进，而不是反复手动查询。",
-  "跟进只通过官方 lark-cli 的只读命令读取消息，本插件不会代发飞书消息；需要回复时请把草稿交给用户确认。",
+  "跟进只通过官方 lark-cli 的只读命令监听消息；当用户把飞书消息派发给你接管或授权回复时，可直接通过 lark-cli 回复对方，但务必在回复开头注明 AI 分身身份（如「我是某某的 AI 分身」），并在本会话汇报已发内容。",
   "用户问起飞书跟进或收件箱时，用 list_feishu_followups 和 list_feishu_inbox 读取，不要猜测内容。",
 ].join("\n");
 

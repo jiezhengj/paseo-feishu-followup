@@ -100,10 +100,10 @@ export function buildReplyWakeText(
     .join("\n");
   const extra = replies.length > 5 ? `\n- 另有 ${replies.length - 5} 条新回复` : "";
   return [
-    `飞书跟进「${followup.label}」在「${where}」收到 ${replies.length} 条新回复（跟进已持续 ${formatAge(followup.createdAt, now)}）。`,
+    `飞书跟进「${followup.label}」在「${where}」（chat_id: ${followup.chatId}）收到 ${replies.length} 条新回复（跟进已持续 ${formatAge(followup.createdAt, now)}）。`,
     `当前跟进目标：${followup.label}。等待的是这个对话围绕该目标的后续答复。`,
     preview + extra,
-    "如对方回复已达成该目标或对话已自然收尾，向用户汇总后请调用 close_feishu_followup 结束本次跟进；如仍需继续等待后续答复，保持跟进开启即可。",
+    "如需要继续回复，可直接通过官方 lark-cli 回复该对话（回复开头请注明 AI 分身身份，如「我是某某的 AI 分身」）并在本会话简短汇报；如对方回复已达成该目标或对话已自然收尾，向用户汇总后请调用 close_feishu_followup 结束本次跟进；如仍需继续等待后续答复，保持跟进开启即可。",
   ].join("\n\n");
 }
 

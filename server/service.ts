@@ -23,15 +23,18 @@ import { createLarkClient, type LarkClient, type LarkIdentity } from "./lark-cli
 import { isQuietHours } from "./quiet-hours.ts";
 import { FeishuStore, pruneInboxItems, pruneMutedChats } from "./store.ts";
 
-export function buildDispatchPrompt(items: readonly InboxItem[]): string {
+export function buildDispatchPrompt(items: readonly InboxItem[], ownerName = ""): string {
   const lines = items.slice(0, 20).map((item, index) => {
     const sender = item.senderName || item.senderId || "未知成员";
     const where = item.chatName || (item.chatType === "p2p" ? "私聊" : "群聊");
     const body = item.content.replace(/\s+/g, " ").slice(0, 400);
-    return `${index + 1}. [${where}] ${sender}：${body}`;
+    return `${index + 1}. [${where}]（chat_id: ${item.chatId}，message_id: ${item.messageId}）${sender}：${body}`;
   });
+  const identityHint = ownerName.trim()
+    ? `「我是 ${ownerName.trim()} 的 AI 分身」`
+    : "「我是对方的 AI 分身」";
   return [
-    "我从飞书收件箱挑了几条消息给你，请帮我处理。需要回复的内容先给出草稿，不要直接在飞书里发送，我确认后再自己发。",
+    `我从飞书收件箱派发了以下消息给你接管处理。如需回复，可直接通过官方 lark-cli 回复对应对话（请在回复开头自然注明身份，例如${identityHint}，让对方知道当前由 AI 分身代为回复），并在本会话简短汇报已发内容。`,
     "",
     lines.join("\n"),
   ].join("\n");
@@ -748,7 +751,8 @@ export class FeishuFollowupService {
     if (items.length === 0) {
       return { ok: false, message: "没有找到选中的消息", state: await this.state() };
     }
-    await this.waker.wake(agentId, buildDispatchPrompt(items));
+    const ownerName = this.store.snapshot().meta.myName;
+    await this.waker.wake(agentId, buildDispatchPrompt(items, ownerName));
     await this.markDispatched(items, agentId);
     const followups = alsoFollowup
       ? await this.ensureFollowups(items, agentId, "")
@@ -777,10 +781,11 @@ export class FeishuFollowupService {
     if (items.length === 0) {
       return { ok: false, message: "没有找到选中的消息", state: await this.state() };
     }
+    const ownerName = this.store.snapshot().meta.myName;
     const created = await createAgentInWorkspace(api, {
       workspaceId,
       provider,
-      prompt: buildDispatchPrompt(items),
+      prompt: buildDispatchPrompt(items, ownerName),
       title: `飞书收件箱：${items.length} 条消息`,
     });
     await this.markDispatched(items, created.agentId);
