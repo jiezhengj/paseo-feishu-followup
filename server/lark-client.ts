@@ -88,8 +88,20 @@ export interface ListThreadMessagesInput {
   order?: "asc" | "desc";
 }
 
+export interface LarkChatInfo {
+  /** `p2p`, `group` or `topic`, as lark-cli reports it. */
+  chatMode: string;
+  name: string;
+  /** `thread` for a topic group; empty when the CLI omits it. */
+  groupMessageType: string;
+}
+
 export interface LarkClient {
   whoami(): Promise<LarkIdentity>;
+  /** Basic chat facts: private chat vs group, group name and topic mode. */
+  getChatInfo(chatId: string): Promise<LarkChatInfo>;
+  /** Message details by id, used to resolve which chat a sent message landed in. */
+  getMessages(messageIds: readonly string[]): Promise<RawLarkMessage[]>;
   listChatMessages(input: ListChatMessagesInput): Promise<RawLarkMessage[]>;
   /**
    * Reads a topic thread. A chat listing only returns the root post for topic groups,
@@ -265,6 +277,44 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
     };
   };
 
+  const getChatInfo = async (chatId: string): Promise<LarkChatInfo> => {
+    const id = chatId.trim();
+    if (!id) throw new Error("getChatInfo needs chatId");
+    const data = await run([...baseArgs(), "im", "chats", "get", "--chat-id", id, "--json"]);
+    const record = isRecord(data) ? data : {};
+    return {
+      chatMode: readString(record, "chat_mode", "chatMode"),
+      name: readString(record, "name", "chat_name"),
+      groupMessageType: readString(record, "group_message_type", "groupMessageType"),
+    };
+  };
+
+  const getMessages = async (messageIds: readonly string[]): Promise<RawLarkMessage[]> => {
+    const ids = messageIds.map((id) => id.trim()).filter(Boolean);
+    if (ids.length === 0) return [];
+    const messages: RawLarkMessage[] = [];
+    for (const group of chunk(ids, 50)) {
+      const data = await run([
+        ...baseArgs(),
+        "im",
+        "+messages-mget",
+        "--message-ids",
+        group.join(","),
+        "--json",
+      ]);
+      const record = isRecord(data) ? data : {};
+      const items = Array.isArray(data)
+        ? data
+        : Array.isArray(record.items)
+          ? record.items
+          : Array.isArray(record.messages)
+            ? record.messages
+            : [];
+      messages.push(...normalizeMessages(items));
+    }
+    return messages;
+  };
+
   const listChatMessages = async (input: ListChatMessagesInput): Promise<RawLarkMessage[]> => {
     const chatId = (input.chatId ?? "").trim();
     const userId = (input.userId ?? "").trim();
@@ -347,5 +397,13 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
     }
   };
 
-  return { whoami, listChatMessages, listThreadMessages, searchMessages, getMessagesReadStatus };
+  return {
+    whoami,
+    getChatInfo,
+    getMessages,
+    listChatMessages,
+    listThreadMessages,
+    searchMessages,
+    getMessagesReadStatus,
+  };
 }

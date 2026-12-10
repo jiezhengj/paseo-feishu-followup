@@ -29,6 +29,9 @@ export function selectNewReplies(
   const own = myOpenId.trim();
   return messages.filter((message) => {
     if (message.deleted) return false;
+    // Follow-ups wake a session for real people only: an auto-created follow-up
+    // on a bot chat would otherwise wake itself on every bot reply.
+    if (message.isBot) return false;
     if (message.messageId === "" || known.has(message.messageId)) return false;
     if (own !== "" && message.senderId === own) return false;
     return matchesFollowup(message, followup);

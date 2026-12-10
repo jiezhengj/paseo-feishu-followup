@@ -49,6 +49,8 @@ function searchableClient(messages: ReturnType<typeof message>[]): {
         userName: "我",
         openId: "ou_me",
       }),
+      getChatInfo: async () => ({ chatMode: "", name: "", groupMessageType: "" }),
+      getMessages: async () => [],
       listChatMessages: async () => [],
       listThreadMessages: async () => [],
       searchMessages: async (input) => {

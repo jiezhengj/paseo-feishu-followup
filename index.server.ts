@@ -18,10 +18,50 @@ import {
   removeGroupBinding,
 } from "./shared/contracts.ts";
 import { feishuSettings } from "./shared/settings.ts";
+import type { FeishuSettingsValues } from "./shared/settings.ts";
 import { FEISHU_SYSTEM_PROMPT, buildFollowupTools } from "./server/agent-tools.ts";
 import type { PaseoApiLike } from "./server/agent-waker.ts";
+import { createLarkClient } from "./server/lark-client.ts";
+import type { LarkClient } from "./server/lark-client.ts";
+import { detectOutboundSends } from "./server/send-detector.ts";
+import type { OutboundSend } from "./server/send-detector.ts";
 import { FeishuFollowupService } from "./server/service.ts";
 import { resolveStateFile } from "./server/store.ts";
+
+/** The parts of a tool-call detail the send detector can read. */
+interface ToolCallDetailLike {
+  type: string;
+  command?: string;
+  output?: unknown;
+  input?: unknown;
+}
+
+function asText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value === null || value === undefined) return "";
+  try {
+    return JSON.stringify(value) ?? "";
+  } catch {
+    return String(value);
+  }
+}
+
+/**
+ * A provider reports a shell call as `shell`; a harness without shell details
+ * falls back to `unknown`, where the command string still sits in `input`.
+ */
+function sendsFromDetail(detail: ToolCallDetailLike): OutboundSend[] {
+  if (detail.type === "shell") {
+    return detectOutboundSends(detail.command ?? "", asText(detail.output));
+  }
+  if (detail.type !== "unknown") return [];
+  const input = detail.input;
+  if (!asText(input).includes("lark-cli")) return [];
+  const record = typeof input === "object" && input !== null ? (input as Record<string, unknown>) : {};
+  const command = typeof record.command === "string" ? record.command : "";
+  if (!command) return [];
+  return detectOutboundSends(command, asText(detail.output));
+}
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(feishuSettings);
@@ -142,6 +182,90 @@ export default function contribute(server: PluginServerContext) {
       }
       context.signal.addEventListener("abort", finish, { once: true });
     });
+  });
+
+  /**
+   * Resolves the chat a single outbound message landed in: the sent message
+   * itself first, then the message it replied to, then the command's own
+   * `--chat-id`, and finally a `--user-id` reverse lookup.
+   */
+  const resolveSendTarget = async (
+    client: LarkClient,
+    send: OutboundSend,
+  ): Promise<{ chatId: string; threadId: string } | null> => {
+    const ids = [...send.sentMessageIds];
+    if (send.messageId) ids.push(send.messageId);
+    if (ids.length > 0) {
+      try {
+        const messages = await client.getMessages(ids);
+        const sent = send.sentMessageIds.length > 0
+          ? messages.find((message) => send.sentMessageIds.includes(message.messageId) && message.chatId !== "")
+          : undefined;
+        const target = sent ?? messages.find((message) => message.chatId !== "");
+        if (target) return { chatId: target.chatId, threadId: target.threadId };
+      } catch (error) {
+        log("读取已发消息详情失败", error);
+      }
+    }
+    if (send.chatId) return { chatId: send.chatId, threadId: "" };
+    if (send.userId) {
+      try {
+        const messages = await client.listChatMessages({ userId: send.userId, pageSize: 1, order: "desc" });
+        const peer = messages.find((message) => message.chatId !== "");
+        if (peer) return { chatId: peer.chatId, threadId: peer.threadId };
+      } catch (error) {
+        log(`反查飞书用户 ${send.userId} 的私聊失败`, error);
+      }
+    }
+    return null;
+  };
+
+  /**
+   * After each turn, look at the shell commands the agent ran. A real lark-cli
+   * send attaches a follow-up to the session that sent it, so the colleague's
+   * reply wakes that session instead of only landing in the inbox. Any failure
+   * is logged and swallowed: the host must never see this hook fail.
+   */
+  server.addHook("agent.turn.after", async (payload, context) => {
+    latestPaseo = context.paseo;
+    try {
+      const values: FeishuSettingsValues = await readSettings();
+      if (!values.followupEnabled || !values.autoFollowAfterSend) return;
+
+      const page = await context.paseo.agents.ref(payload.agent.id).timeline.refetch({
+        direction: "tail",
+        limit: 1,
+        wholeTurns: true,
+      });
+      const entries = payload.turnId === null
+        ? page.entries
+        : page.entries.filter((entry) => entry.turnId === payload.turnId);
+      if (entries.length === 0) return;
+
+      const client = createLarkClient({ cliPath: values.larkCliPath, profile: values.larkProfile });
+      for (const entry of entries) {
+        const item = entry.item;
+        if (item.type !== "tool_call") continue;
+        for (const send of sendsFromDetail(item.detail)) {
+          // A bot-identity send is not the user speaking; do not follow it.
+          if (send.asIdentity === "bot") continue;
+          const target = await resolveSendTarget(client, send);
+          if (!target) continue;
+          const result = await service.autoWatch({
+            chatId: target.chatId,
+            threadId: target.threadId,
+            sentMessageId: send.sentMessageIds[0] ?? send.messageId,
+            targetAgentId: payload.agent.id,
+            targetWorkspaceId: payload.agent.workspaceId,
+            autoFollowGroupChat: values.autoFollowGroupChat,
+            settings: values,
+          });
+          if (result.created) log(`外发消息后已自动建立跟进：${target.chatId}`);
+        }
+      }
+    } catch (error) {
+      log("自动跟进检查失败", error);
+    }
   });
 
   server.addHook("agent.open.before", async (payload, context) => {

@@ -15,6 +15,10 @@ export const feishuSettingsSchema = z.object({
 
   // 定向跟进
   followupEnabled: z.boolean().default(true),
+  // Agent 用 lark-cli 发出消息后，自动为发起会话建立跟进
+  autoFollowAfterSend: z.boolean().default(true),
+  // 普通群内发消息时是否跟进整个群；话题群始终只跟进对应话题
+  autoFollowGroupChat: z.boolean().default(false),
   followupPollIntervalSeconds: z.number().int().min(15).max(3600).default(60),
   followupTimeoutEnabled: z.boolean().default(true),
   followupTimeoutHours: z.number().int().min(1).max(720).default(72),

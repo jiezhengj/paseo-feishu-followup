@@ -50,6 +50,8 @@ interface FormDraft {
   larkCliPath: string;
   larkProfile: string;
   followupEnabled: boolean;
+  autoFollowAfterSend: boolean;
+  autoFollowGroupChat: boolean;
   followupPollIntervalSeconds: string;
   followupTimeoutEnabled: boolean;
   followupTimeoutHours: string;
@@ -86,6 +88,8 @@ const toDraft = (v: FeishuSettingsValues): FormDraft => ({
   larkCliPath: v.larkCliPath,
   larkProfile: v.larkProfile,
   followupEnabled: v.followupEnabled,
+  autoFollowAfterSend: v.autoFollowAfterSend,
+  autoFollowGroupChat: v.autoFollowGroupChat,
   followupPollIntervalSeconds: String(v.followupPollIntervalSeconds),
   followupTimeoutEnabled: v.followupTimeoutEnabled,
   followupTimeoutHours: String(v.followupTimeoutHours),
@@ -128,6 +132,8 @@ function buildValues(d: FormDraft, fb: FeishuSettingsValues): FeishuSettingsValu
     larkCliPath: d.larkCliPath.trim() || DEFAULT_SETTINGS.larkCliPath,
     larkProfile: d.larkProfile.trim(),
     followupEnabled: d.followupEnabled,
+    autoFollowAfterSend: d.autoFollowAfterSend,
+    autoFollowGroupChat: d.autoFollowGroupChat,
     followupPollIntervalSeconds: parseIntBound(d.followupPollIntervalSeconds, fb.followupPollIntervalSeconds, LIMITS.followupPollIntervalSeconds),
     followupTimeoutEnabled: d.followupTimeoutEnabled,
     followupTimeoutHours: parseIntBound(d.followupTimeoutHours, fb.followupTimeoutHours, LIMITS.followupTimeoutHours),
@@ -481,6 +487,24 @@ function Form({
                   unit="秒"
                   presets={[{ label: "30 秒", value: "30" }, { label: "1 分钟", value: "60" }, { label: "2 分钟", value: "120" }, { label: "5 分钟", value: "300" }]}
                 />
+                <Hairline theme={theme} />
+                <SettingsSwitch
+                  label="外发消息后自动跟进"
+                  hint="会话里用官方 lark-cli 发出飞书消息后，自动为该会话建立跟进（私聊与话题群）"
+                  value={draft.autoFollowAfterSend}
+                  onValueChange={(value) => updateImmediate({ autoFollowAfterSend: value })}
+                />
+                {draft.autoFollowAfterSend ? (
+                  <>
+                    <Hairline theme={theme} />
+                    <SettingsSwitch
+                      label="群内发消息也跟进整个群"
+                      hint="普通群里发出消息时跟进整个群聊；话题群始终只跟进对应话题"
+                      value={draft.autoFollowGroupChat}
+                      onValueChange={(value) => updateImmediate({ autoFollowGroupChat: value })}
+                    />
+                  </>
+                ) : null}
               </>
             ) : null}
           </SurfaceCard>

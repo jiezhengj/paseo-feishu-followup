@@ -151,6 +151,7 @@ export function FeishuComposerPill({
                     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }} numberOfLines={1}>
                       {followup.chatType === "group" ? "群聊" : followup.chatType === "p2p" ? "私聊" : "会话"}
                       {followup.threadId ? " · 话题" : ""}
+                      {followup.targetSource === "auto-send" ? " · 发消息后自动跟进" : ""}
                       {` · 已回复 ${followup.replyCount} 次`}
                       {` · 更新于 ${formatRelativeTime(followup.updatedAt)}`}
                     </Text>

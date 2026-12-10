@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { DEFAULT_SETTINGS, type FeishuSettingsValues } from "../shared/settings.ts";
 import type {
+  ChatKind,
   ConnectionState,
   FeishuFollowup,
   GroupBinding,
@@ -19,7 +20,7 @@ import type {
 import { createAgentInWorkspace, createAgentWaker, type AgentWaker, type PaseoApiLike } from "./agent-waker.ts";
 import { FollowupEngine } from "./followup-engine.ts";
 import { InboxEngine, buildTriagePrompt } from "./inbox-engine.ts";
-import { createLarkClient, type LarkClient, type LarkIdentity } from "./lark-client.ts";
+import { createLarkClient, type LarkClient, type LarkClientConfig, type LarkIdentity } from "./lark-client.ts";
 import { isQuietHours } from "./quiet-hours.ts";
 import { FeishuStore, pruneInboxItems, pruneMutedChats } from "./store.ts";
 
@@ -136,6 +137,67 @@ export interface ServiceDeps {
   getPaseo: () => PaseoApiLike | null;
   log: (message: string, error?: unknown) => void;
   now?: () => number;
+  /** Overridable so tests can exercise follow-up bookkeeping without lark-cli. */
+  createClient?: (config: LarkClientConfig) => LarkClient;
+}
+
+/** Where an outbound message should be followed, and why it was skipped. */
+export interface AutoFollowDecision {
+  scope: "chat" | "thread" | null;
+  threadId: string;
+  reason: string;
+}
+
+/**
+ * Decides how far a follow-up reaches for one outbound message. Private chats
+ * follow the whole conversation, topic groups follow the single topic, and a
+ * plain group is only followed when the user asked for it.
+ */
+export function decideAutoFollow(input: {
+  chatMode: string;
+  groupMessageType: string;
+  threadId?: string;
+  sentMessageId?: string;
+  hasChatId: boolean;
+  autoFollowGroupChat: boolean;
+}): AutoFollowDecision {
+  if (!input.hasChatId) {
+    return { scope: null, threadId: "", reason: "缺少会话 id，无法建立跟进" };
+  }
+  const chatMode = input.chatMode.trim().toLowerCase();
+  if (chatMode === "p2p") {
+    return { scope: "chat", threadId: "", reason: "私聊跟进整个会话" };
+  }
+  const explicitThread = (input.threadId ?? "").trim();
+  const sentMessageId = (input.sentMessageId ?? "").trim();
+  const isTopicGroup = input.groupMessageType.trim().toLowerCase() === "thread";
+
+  if (isTopicGroup) {
+    // A topic group's root post id works as the thread handle for lark-cli.
+    const handle = explicitThread || sentMessageId;
+    if (!handle) {
+      return { scope: null, threadId: "", reason: "话题群拿不到话题句柄，跳过" };
+    }
+    return { scope: "thread", threadId: handle, reason: "话题群跟进该话题" };
+  }
+
+  if (explicitThread) {
+    return { scope: "thread", threadId: explicitThread, reason: "消息回复在话题里，跟进该话题" };
+  }
+  if (!input.autoFollowGroupChat) {
+    return { scope: null, threadId: "", reason: "普通群未开启自动跟进" };
+  }
+  return { scope: "chat", threadId: "", reason: "按设置跟进整个群" };
+}
+
+export interface AutoWatchInput {
+  chatId: string;
+  threadId?: string;
+  sentMessageId?: string;
+  targetAgentId: string;
+  targetWorkspaceId?: string | null;
+  autoFollowGroupChat: boolean;
+  settings: FeishuSettingsValues;
 }
 
 /**
@@ -148,6 +210,7 @@ export class FeishuFollowupService {
   private readonly getPaseo: () => PaseoApiLike | null;
   private readonly log: (message: string, error?: unknown) => void;
   private readonly now: () => number;
+  private readonly createClient: (config: LarkClientConfig) => LarkClient;
   private readonly waker: AgentWaker;
   private readonly followups: FollowupEngine;
   private readonly inbox: InboxEngine;
@@ -168,6 +231,7 @@ export class FeishuFollowupService {
     this.getPaseo = deps.getPaseo;
     this.log = deps.log;
     this.now = deps.now ?? Date.now;
+    this.createClient = deps.createClient ?? createLarkClient;
     this.store = new FeishuStore(deps.stateFile, this.now);
     this.waker = createAgentWaker({ getPaseo: deps.getPaseo, log: deps.log });
 
@@ -211,7 +275,7 @@ export class FeishuFollowupService {
   private clientFor(settings: FeishuSettingsValues): LarkClient {
     const key = `${settings.larkCliPath}\u0000${settings.larkProfile}`;
     if (!this.client || this.clientKey !== key) {
-      this.client = createLarkClient({
+      this.client = this.createClient({
         cliPath: settings.larkCliPath,
         profile: settings.larkProfile,
       });
@@ -402,13 +466,41 @@ export class FeishuFollowupService {
       .filter((message) => (threadId ? message.threadId === threadId : true))
       .map((message) => message.messageId);
     const first = messages.find((message) => message.chatId === chatId);
+
+    // lark-cli's message listings omit chat_type and chat_name, so ask the chat
+    // endpoint; any failure keeps the message-derived values.
+    let chatMode = "";
+    let groupName = "";
+    try {
+      const info = await client.getChatInfo(chatId);
+      chatMode = info.chatMode.trim().toLowerCase();
+      groupName = info.name.trim();
+    } catch (error) {
+      this.log(`读取会话 ${chatId} 信息失败，按消息内容推断`, error);
+    }
+
+    const chatType: ChatKind =
+      chatMode === "p2p"
+        ? "p2p"
+        : chatMode === "group" || chatMode === "topic"
+          ? "group"
+          : (first?.chatType ?? "unknown");
+    const myOpenId = this.store.snapshot().meta.myOpenId.trim();
+    const peer =
+      chatType === "p2p"
+        ? messages.find(
+            (message) =>
+              message.senderId !== "" && message.senderId !== myOpenId && !message.isBot,
+          )
+        : undefined;
+    const chatName = (chatType === "p2p" ? peer?.senderName || first?.chatName : groupName || first?.chatName) ?? "";
     const now = this.now();
     const followup: FeishuFollowup = {
       id: randomUUID(),
-      label: (input.label ?? "").trim() || first?.chatName || chatId,
+      label: (input.label ?? "").trim() || chatName || chatId,
       chatId,
-      chatName: first?.chatName ?? "",
-      chatType: first?.chatType ?? "unknown",
+      chatName,
+      chatType,
       threadId,
       baselineMessageIds: baseline,
       seenMessageIds: [],
@@ -430,6 +522,85 @@ export class FeishuFollowupService {
     });
     await this.followups.sync();
     return { followup, state: await this.state() };
+  }
+
+  async autoWatch(input: AutoWatchInput): Promise<{ created: boolean; reason: string; id?: string }> {
+    const chatId = input.chatId.trim();
+    if (!chatId) return { created: false, reason: "缺少会话 id" };
+    const targetAgentId = input.targetAgentId.trim();
+    if (!targetAgentId) return { created: false, reason: "缺少目标会话 id" };
+
+    const client = this.clientFor(input.settings);
+    let chatMode = "";
+    let groupMessageType = "";
+    try {
+      const info = await client.getChatInfo(chatId);
+      chatMode = info.chatMode.trim().toLowerCase();
+      groupMessageType = info.groupMessageType.trim().toLowerCase();
+    } catch (error) {
+      this.log(`读取会话 ${chatId} 信息失败，按群聊规则处理`, error);
+    }
+
+    const decision = decideAutoFollow({
+      chatMode,
+      groupMessageType,
+      threadId: input.threadId,
+      sentMessageId: input.sentMessageId,
+      hasChatId: true,
+      autoFollowGroupChat: input.autoFollowGroupChat,
+    });
+    if (decision.scope === null) return { created: false, reason: decision.reason };
+
+    await this.store.load();
+    const threadId = decision.scope === "thread" ? decision.threadId : "";
+    // A direct chat with a bot or an app never gets a human reply, so a
+    // follow-up there would wake nobody and time out later.
+    if (decision.scope === "chat" && chatMode === "p2p" && (await this.isBotDirectChat(client, chatId))) {
+      return { created: false, reason: "私聊对方是机器人，不建立跟进" };
+    }
+    // Never rebuild over a live follow-up, whoever created it: it already
+    // carries its own baseline and its own target session.
+    const active = this.store
+      .snapshot()
+      .followups.find(
+        (item) => item.chatId === chatId && item.threadId === threadId && item.status === "active",
+      );
+    if (active) return { created: false, reason: "已有活跃跟进", id: active.id };
+
+    try {
+      const { followup } = await this.watch({
+        chatId,
+        threadId,
+        targetAgentId,
+        targetWorkspaceId: (input.targetWorkspaceId ?? "").trim(),
+        targetSource: "auto-send",
+      });
+      return { created: true, reason: decision.reason, id: followup.id };
+    } catch (error) {
+      this.log(`自动建立跟进失败：${chatId}`, error);
+      return {
+        created: false,
+        reason: `自动建立跟进失败：${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+
+  /**
+   * True when every counterpart in a direct chat is a bot or an app. A brand new
+   * chat holds only our own message, which is not bot-only and stays followable.
+   */
+  private async isBotDirectChat(client: LarkClient, chatId: string): Promise<boolean> {
+    try {
+      const messages = await client.listChatMessages({ chatId, pageSize: 10, order: "desc" });
+      const myOpenId = this.store.snapshot().meta.myOpenId.trim();
+      const others = messages.filter(
+        (message) => message.senderId !== "" && message.senderId !== myOpenId,
+      );
+      return others.length > 0 && others.every((message) => message.isBot);
+    } catch (error) {
+      this.log(`判断私聊对方是否为机器人失败：${chatId}`, error);
+      return false;
+    }
   }
 
   async closeFollowup(id: string): Promise<{ ok: boolean; message: string; state: PublicState }> {

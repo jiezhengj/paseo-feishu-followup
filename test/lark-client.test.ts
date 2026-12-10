@@ -273,3 +273,85 @@ test("listThreadMessages requires a thread id", async () => {
   });
   await assert.rejects(() => client.listThreadMessages({ threadId: " " }), /needs threadId/);
 });
+
+test("getChatInfo asks the chat endpoint and reads mode, name and topic type", async () => {
+  const calls: Call[] = [];
+  const client = createLarkClient({
+    cliPath: "lark-cli",
+    profile: "",
+    runner: fakeRunner(
+      { ok: true, data: { chat_mode: "group", name: "项目群", group_message_type: "thread" } },
+      calls,
+    ),
+  });
+
+  const info = await client.getChatInfo("oc_chat");
+  assert.deepEqual(info, { chatMode: "group", name: "项目群", groupMessageType: "thread" });
+  assert.deepEqual(calls[0]?.args, [
+    "--as",
+    "user",
+    "im",
+    "chats",
+    "get",
+    "--chat-id",
+    "oc_chat",
+    "--json",
+  ]);
+});
+
+test("getChatInfo falls back to empty strings for a p2p chat", async () => {
+  const client = createLarkClient({
+    cliPath: "lark-cli",
+    profile: "",
+    runner: fakeRunner({ ok: true, data: { chat_mode: "p2p" } }),
+  });
+
+  assert.deepEqual(await client.getChatInfo("oc_p2p"), {
+    chatMode: "p2p",
+    name: "",
+    groupMessageType: "",
+  });
+});
+
+test("getMessages sends one mget call and normalizes the batch", async () => {
+  const calls: Call[] = [];
+  const client = createLarkClient({
+    cliPath: "lark-cli",
+    profile: "",
+    runner: fakeRunner(
+      { ok: true, data: { items: [messagePayload("om_1"), messagePayload("om_2")] } },
+      calls,
+    ),
+  });
+
+  const messages = await client.getMessages(["om_1", "om_2"]);
+  assert.deepEqual(
+    messages.map((entry) => entry.messageId),
+    ["om_1", "om_2"],
+  );
+  assert.deepEqual(calls[0]?.args, [
+    "--as",
+    "user",
+    "im",
+    "+messages-mget",
+    "--message-ids",
+    "om_1,om_2",
+    "--json",
+  ]);
+});
+
+test("getMessages accepts a bare array and skips the CLI for no ids", async () => {
+  const calls: Call[] = [];
+  const client = createLarkClient({
+    cliPath: "lark-cli",
+    profile: "",
+    runner: fakeRunner([messagePayload("om_3")], calls),
+  });
+
+  assert.deepEqual(
+    (await client.getMessages(["om_3"])).map((entry) => entry.messageId),
+    ["om_3"],
+  );
+  assert.deepEqual(await client.getMessages([]), []);
+  assert.equal(calls.length, 1);
+});

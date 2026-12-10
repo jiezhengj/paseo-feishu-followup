@@ -23,6 +23,7 @@ const SOURCE_LABEL: Record<TargetResolution["source"], string> = {
 
 export const FEISHU_SYSTEM_PROMPT = [
   "如果用户要你留意某个飞书群或私聊里的回复，用 watch_feishu_followup 建立跟进，而不是反复手动查询。",
+  "你用官方 lark-cli 在飞书发出消息后，插件会自动为该会话/话题建立跟进，无需再调用 watch_feishu_followup；只有要跟踪别的会话或话题时才手动调用。",
   "跟进只通过官方 lark-cli 的只读命令监听消息；当用户把飞书消息派发给你接管或授权回复时，可直接通过 lark-cli 回复对方，但务必在回复开头注明 AI 分身身份（如「我是某某的 AI 分身」），并在本会话汇报已发内容。",
   "用户问起飞书跟进或收件箱时，用 list_feishu_followups 和 list_feishu_inbox 读取，不要猜测内容。",
 ].join("\n");
@@ -31,7 +32,8 @@ function followupLine(followup: FeishuFollowup): string {
   const where = followup.chatName || followup.chatId;
   const thread = followup.threadId ? `（话题 ${followup.threadId}）` : "";
   const replies = followup.replyCount > 0 ? `，已收到 ${followup.replyCount} 条回复` : "";
-  return `${followup.label} · ${where}${thread} · ${followup.status}${replies} · id ${followup.id}`;
+  const auto = followup.targetSource === "auto-send" ? " · 自动跟进" : "";
+  return `${followup.label} · ${where}${thread} · ${followup.status}${auto}${replies} · id ${followup.id}`;
 }
 
 export function buildFollowupTools(binding: ToolBinding) {

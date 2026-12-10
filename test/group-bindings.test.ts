@@ -134,6 +134,8 @@ async function harness(options: {
       userName: "我",
       openId: "ou_me",
     }),
+    getChatInfo: async () => ({ chatMode: "", name: "", groupMessageType: "" }),
+    getMessages: async () => [],
     listThreadMessages: async () => [],
     listChatMessages: async (input: ListChatMessagesInput) => {
       pulls.push(input);

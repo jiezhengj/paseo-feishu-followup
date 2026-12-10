@@ -30,6 +30,8 @@ function fakeClient(messages: Parameters<typeof selectNewReplies>[0]): LarkClien
     }),
     listChatMessages: async () => [...messages],
     listThreadMessages: async () => [...messages],
+    getChatInfo: async () => ({ chatMode: "", name: "", groupMessageType: "" }),
+    getMessages: async () => [],
     searchMessages: async () => [],
     getMessagesReadStatus: async () => null,
   };
@@ -285,7 +287,9 @@ test("thread follow-ups read the thread endpoint instead of the chat listing", a
             message({ messageId: "om_base", threadId: "omt_1" }),
           ];
         },
-        searchMessages: async () => [],
+        getChatInfo: async () => ({ chatMode: "", name: "", groupMessageType: "" }),
+    getMessages: async () => [],
+    searchMessages: async () => [],
         getMessagesReadStatus: async () => null,
       }),
       wake: async (agentId, text) => {
@@ -303,4 +307,16 @@ test("thread follow-ups read the thread endpoint instead of the chat listing", a
   } finally {
     await cleanup();
   }
+});
+
+test("selectNewReplies skips bot replies so auto follow-ups cannot loop", () => {
+  const messages = [
+    message({ messageId: "om_human", isBot: false }),
+    message({ messageId: "om_bot", isBot: true }),
+  ];
+  const seen = selectNewReplies(messages, followup({ baselineMessageIds: [] }), "ou_me");
+  assert.deepEqual(
+    seen.map((entry) => entry.messageId),
+    ["om_human"],
+  );
 });
