@@ -50,6 +50,7 @@ function searchableClient(messages: ReturnType<typeof message>[]): {
         openId: "ou_me",
       }),
       listChatMessages: async () => [],
+      listThreadMessages: async () => [],
       searchMessages: async (input) => {
         inputs.push({
           chatType: input.chatType,

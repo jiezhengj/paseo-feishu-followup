@@ -242,6 +242,7 @@ function inboxClient(messages: ReturnType<typeof message>[]): LarkClient {
       openId: "ou_me",
     }),
     listChatMessages: async () => [],
+      listThreadMessages: async () => [],
     searchMessages: async (input) =>
       input.chatType === "p2p" ? messages.map((item) => ({ ...item })) : [],
     getMessagesReadStatus: async () => null,
@@ -331,6 +332,7 @@ function lifecycleEngine(options: {
           openId: "ou_me",
         }),
         listChatMessages: async () => [],
+      listThreadMessages: async () => [],
         searchMessages: async () => [],
         getMessagesReadStatus: async () => null,
       }) as LarkClient,

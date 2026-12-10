@@ -238,27 +238,35 @@ export class FollowupEngine {
         .followups.filter((item) => item.status === "active");
       if (remaining.length === 0) return;
 
-      const byChat = new Map<string, FeishuFollowup[]>();
+      const byChat = new Map<string, { chatId: string; threadId: string; items: FeishuFollowup[] }>();
       for (const followup of remaining) {
-        const list = byChat.get(followup.chatId) ?? [];
-        list.push(followup);
-        byChat.set(followup.chatId, list);
+        const key = `${followup.chatId}\u0000${followup.threadId}`;
+        const group = byChat.get(key) ?? {
+          chatId: followup.chatId,
+          threadId: followup.threadId,
+          items: [],
+        };
+        group.items.push(followup);
+        byChat.set(key, group);
       }
 
       const maxChats = this.deps.maxChatsPerTick ?? 10;
       let checked = 0;
-      for (const [chatId, followups] of byChat) {
+      for (const group of byChat.values()) {
         if (checked >= maxChats) break;
         checked += 1;
+        const { chatId, threadId, items } = group;
         let messages: RawLarkMessage[];
         try {
-          messages = await client.listChatMessages({ chatId, pageSize: 50, order: "desc" });
+          messages = threadId
+            ? await client.listThreadMessages({ threadId, chatId, pageSize: 50, order: "desc" })
+            : await client.listChatMessages({ chatId, pageSize: 50, order: "desc" });
         } catch (error) {
           this.deps.log(`拉取会话 ${chatId} 消息失败`, error);
           continue;
         }
 
-        for (const followup of followups) {
+        for (const followup of items) {
           const replies = selectNewReplies(messages, followup, myOpenId);
           if (replies.length === 0) continue;
           try {

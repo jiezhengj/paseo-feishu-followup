@@ -134,6 +134,7 @@ async function harness(options: {
       userName: "我",
       openId: "ou_me",
     }),
+    listThreadMessages: async () => [],
     listChatMessages: async (input: ListChatMessagesInput) => {
       pulls.push(input);
       return options.plainMessages ?? [];

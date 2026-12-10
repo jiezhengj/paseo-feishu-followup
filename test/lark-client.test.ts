@@ -223,3 +223,53 @@ test("formatLarkTime keeps the local offset", () => {
   const formatted = formatLarkTime(new Date(2026, 5, 1, 8, 5, 9).getTime());
   assert.match(formatted, /^2026-06-01T08:05:09[+-]\d{2}:\d{2}$/);
 });
+
+test("listThreadMessages calls the thread endpoint with the official flags", async () => {
+  const calls: Call[] = [];
+  const client = createLarkClient({
+    cliPath: "lark-cli",
+    profile: "",
+    runner: fakeRunner(
+      {
+        ok: true,
+        data: {
+          messages: [messagePayload("om_reply_1", { thread_id: "", chat_id: "" })],
+        },
+      },
+      calls,
+    ),
+  });
+
+  const messages = await client.listThreadMessages({
+    threadId: "omt_9",
+    chatId: "oc_chat",
+    pageSize: 80,
+    order: "desc",
+  });
+
+  const args = calls[0]?.args ?? [];
+  assert.deepEqual(
+    args.slice(0, 4),
+    ["--as", "user", "im", "+threads-messages-list"],
+  );
+  assert.equal(args.includes("--thread"), true);
+  assert.equal(args[args.indexOf("--thread") + 1], "omt_9");
+  assert.equal(args[args.indexOf("--order") + 1], "desc");
+  assert.equal(args[args.indexOf("--page-size") + 1], "50");
+  assert.equal(args.includes("--no-reactions"), false);
+  assert.equal(args[args.indexOf("--format") + 1], "json");
+
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0]?.messageId, "om_reply_1");
+  assert.equal(messages[0]?.threadId, "omt_9");
+  assert.equal(messages[0]?.chatId, "oc_chat");
+});
+
+test("listThreadMessages requires a thread id", async () => {
+  const client = createLarkClient({
+    cliPath: "lark-cli",
+    profile: "",
+    runner: fakeRunner({ ok: true, data: { messages: [] } }),
+  });
+  await assert.rejects(() => client.listThreadMessages({ threadId: " " }), /needs threadId/);
+});

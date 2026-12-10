@@ -80,9 +80,22 @@ export interface SearchMessagesInput {
   excludeBotSender?: boolean;
 }
 
+export interface ListThreadMessagesInput {
+  threadId: string;
+  /** Fallback for replies that omit chat_id; the thread endpoint usually includes it. */
+  chatId?: string;
+  pageSize?: number;
+  order?: "asc" | "desc";
+}
+
 export interface LarkClient {
   whoami(): Promise<LarkIdentity>;
   listChatMessages(input: ListChatMessagesInput): Promise<RawLarkMessage[]>;
+  /**
+   * Reads a topic thread. A chat listing only returns the root post for topic groups,
+   * so thread follow-ups must read the thread itself to see replies.
+   */
+  listThreadMessages(input: ListThreadMessagesInput): Promise<RawLarkMessage[]>;
   searchMessages(input: SearchMessagesInput): Promise<RawLarkMessage[]>;
   /** Returns null when the read-status endpoint is unavailable; callers must not depend on it. */
   getMessagesReadStatus(messageIds: readonly string[]): Promise<Map<string, boolean> | null>;
@@ -270,6 +283,24 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
     return normalizeMessages(record.messages);
   };
 
+  const listThreadMessages = async (input: ListThreadMessagesInput): Promise<RawLarkMessage[]> => {
+    const threadId = (input.threadId ?? "").trim();
+    if (!threadId) throw new Error("listThreadMessages needs threadId");
+    const chatId = (input.chatId ?? "").trim();
+    const args = [...baseArgs(), "im", "+threads-messages-list", "--thread", threadId];
+    args.push("--order", input.order ?? "desc");
+    args.push("--page-size", String(Math.min(Math.max(input.pageSize ?? 50, 1), 50)));
+    args.push("--format", "json");
+
+    const data = await run(args);
+    const record = isRecord(data) ? data : {};
+    return normalizeMessages(record.messages).map((message) => ({
+      ...message,
+      threadId: message.threadId || threadId,
+      chatId: message.chatId || chatId,
+    }));
+  };
+
   const searchMessages = async (input: SearchMessagesInput): Promise<RawLarkMessage[]> => {
     const args = [...baseArgs(), "im", "+messages-search"];
     const query = (input.query ?? "").trim();
@@ -316,5 +347,5 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
     }
   };
 
-  return { whoami, listChatMessages, searchMessages, getMessagesReadStatus };
+  return { whoami, listChatMessages, listThreadMessages, searchMessages, getMessagesReadStatus };
 }

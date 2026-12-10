@@ -135,6 +135,7 @@ function fakeClient(messages: Awaited<ReturnType<LarkClient["searchMessages"]>>)
         openId: "ou_me",
       }),
       listChatMessages: async () => [],
+      listThreadMessages: async () => [],
       searchMessages: async () => {
         state.calls += 1;
         return [...messages];

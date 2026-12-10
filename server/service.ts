@@ -388,12 +388,11 @@ export class FeishuFollowupService {
     const targetAgentId = input.targetAgentId.trim();
     if (!targetAgentId) throw new Error("缺少目标会话 id");
 
-    const messages = await this.clientFor(settings).listChatMessages({
-      chatId,
-      pageSize: 50,
-      order: "desc",
-    });
     const threadId = (input.threadId ?? "").trim();
+    const client = this.clientFor(settings);
+    const messages = threadId
+      ? await client.listThreadMessages({ threadId, chatId, pageSize: 50, order: "desc" })
+      : await client.listChatMessages({ chatId, pageSize: 50, order: "desc" });
     const baseline = messages
       .filter((message) => (threadId ? message.threadId === threadId : true))
       .map((message) => message.messageId);

@@ -29,6 +29,7 @@ function fakeClient(messages: Parameters<typeof selectNewReplies>[0]): LarkClien
       openId: "ou_me",
     }),
     listChatMessages: async () => [...messages],
+    listThreadMessages: async () => [...messages],
     searchMessages: async () => [],
     getMessagesReadStatus: async () => null,
   };
@@ -244,6 +245,61 @@ test("quiet hours pause follow-up polling only when asked to", async () => {
     assert.equal(calls, 0);
     await makeEngine(false).pollOnce();
     assert.equal(calls, 1);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("thread follow-ups read the thread endpoint instead of the chat listing", async () => {
+  const { dir, cleanup } = await tempDir();
+  try {
+    const store = new FeishuStore(join(dir, "state.json"), () => NOW);
+    await store.update((draft) => {
+      draft.meta.myOpenId = "ou_me";
+      draft.followups.push(followup({ threadId: "omt_1", baselineMessageIds: ["om_base"], createdAt: NOW - 60_000 }));
+    });
+    let chatCalls = 0;
+    let threadCalls = 0;
+    const wakes: Array<{ agentId: string; text: string }> = [];
+    const engine = new FollowupEngine({
+      store,
+      getSettings: async () => settings(),
+      getClient: () => ({
+        whoami: async () => ({
+          profile: "",
+          appId: "",
+          brand: "feishu",
+          identity: "user",
+          tokenStatus: "ready",
+          userName: "我",
+          openId: "ou_me",
+        }),
+        listChatMessages: async () => {
+          chatCalls += 1;
+          return [];
+        },
+        listThreadMessages: async () => {
+          threadCalls += 1;
+          return [
+            message({ messageId: "om_reply", threadId: "omt_1", content: "话题里的回复" }),
+            message({ messageId: "om_base", threadId: "omt_1" }),
+          ];
+        },
+        searchMessages: async () => [],
+        getMessagesReadStatus: async () => null,
+      }),
+      wake: async (agentId, text) => {
+        wakes.push({ agentId, text });
+      },
+      log: () => undefined,
+      now: () => NOW,
+    });
+
+    await engine.pollOnce();
+    assert.equal(chatCalls, 0);
+    assert.equal(threadCalls, 1);
+    assert.equal(wakes.length, 1);
+    assert.match(wakes[0]?.text ?? "", /话题里的回复/);
   } finally {
     await cleanup();
   }
