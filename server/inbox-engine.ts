@@ -94,7 +94,12 @@ export function bindingShouldTrigger(binding: GroupBinding, item: InboxItem): bo
 /** Prompt sent to the bound session, including the exact ids an agent may act on. */
 export function buildBindingWakePrompt(item: InboxItem, binding: GroupBinding): string {
   const sender = item.senderName || item.senderId || "未知成员";
-  const body = item.content.trim().slice(0, 600) || "（没有文本内容）";
+  const trimmed = item.content.trim();
+  const body =
+    trimmed.length > 6000
+      ? `${trimmed.slice(0, 6000)}…（正文过长已截断，请按 message_id 拉取全文）`
+      : trimmed || "（没有文本内容）";
+  const threadLine = item.threadId ? `话题 thread_id：${item.threadId}` : "";
   const link = item.appLink ? `飞书直达链接：${item.appLink}` : "飞书直达链接：无";
   const instruction =
     binding.replyMode === "agent_can_reply"
@@ -104,6 +109,7 @@ export function buildBindingWakePrompt(item: InboxItem, binding: GroupBinding): 
     `飞书群「${binding.chatName || item.chatName || item.chatId}」有新消息，这个群已经和当前会话长期绑定。`,
     `群 chat_id：${item.chatId}`,
     `消息 message_id：${item.messageId}`,
+    ...(threadLine ? [threadLine] : []),
     link,
     `发送人：${sender}`,
     "",
@@ -243,7 +249,7 @@ export function resolveInboxPollPlan(input: {
 export function buildTriagePrompt(items: readonly InboxItem[]): string {
   const lines = items.slice(0, 12).map((item, index) => {
     const sender = item.senderName || item.senderId || "未知成员";
-    const body = item.content.replace(/\s+/g, " ").slice(0, 160);
+    const body = item.content.replace(/\s+/g, " ").slice(0, 800);
     const priority = item.priority === "high" ? "高优" : "普通";
     return `${index + 1}. [${priority}] [${item.chatName || item.chatType}] ${sender}：${body}`;
   });

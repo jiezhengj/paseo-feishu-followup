@@ -90,17 +90,28 @@ export function buildReplyWakeText(
   now: number,
 ): string {
   const where = followup.chatName || followup.chatId;
+  const threadNote = followup.threadId ? `，thread_id: ${followup.threadId}` : "";
   const preview = replies
     .slice(0, 5)
     .map((reply) => {
       const sender = reply.senderName || reply.senderId || "未知成员";
-      const body = reply.content.replace(/\s+/g, " ").slice(0, 200);
-      return `- ${sender}：${body}`;
+      const trimmed = reply.content.trim();
+      const body =
+        trimmed.length > 6000
+          ? `${trimmed.slice(0, 6000)}…（正文过长已截断，请按 message_id 拉取全文）`
+          : trimmed || "（没有文本内容）";
+      const meta = [
+        `message_id: ${reply.messageId}`,
+        reply.threadId ? `thread_id: ${reply.threadId}` : "",
+      ]
+        .filter(Boolean)
+        .join("，");
+      return `- ${sender}（${meta}）：\n${body}`;
     })
-    .join("\n");
+    .join("\n\n");
   const extra = replies.length > 5 ? `\n- 另有 ${replies.length - 5} 条新回复` : "";
   return [
-    `飞书跟进「${followup.label}」在「${where}」（chat_id: ${followup.chatId}）收到 ${replies.length} 条新回复（跟进已持续 ${formatAge(followup.createdAt, now)}）。`,
+    `飞书跟进「${followup.label}」在「${where}」（chat_id: ${followup.chatId}${threadNote}）收到 ${replies.length} 条新回复（跟进已持续 ${formatAge(followup.createdAt, now)}）。`,
     `当前跟进目标：${followup.label}。等待的是这个对话围绕该目标的后续答复。`,
     preview + extra,
     "如需要继续回复，可直接通过官方 lark-cli 回复该对话（回复开头请注明 AI 分身身份，如「我是某某的 AI 分身」）并在本会话简短汇报；如对方回复已达成该目标或对话已自然收尾，向用户汇总后请调用 close_feishu_followup 结束本次跟进；如仍需继续等待后续答复，保持跟进开启即可。",
@@ -267,15 +278,19 @@ export class FollowupEngine {
         }
 
         for (const followup of items) {
-          const replies = selectNewReplies(messages, followup, myOpenId);
+          const latest = this.deps.store
+            .snapshot()
+            .followups.find((entry) => entry.id === followup.id);
+          if (!latest || latest.status !== "active") continue;
+          const replies = selectNewReplies(messages, latest, myOpenId);
           if (replies.length === 0) continue;
           try {
-            await this.deps.wake(followup.targetAgentId, buildReplyWakeText(followup, replies, now));
+            await this.deps.wake(latest.targetAgentId, buildReplyWakeText(latest, replies, now));
           } catch (error) {
-            this.deps.log(`唤醒会话 ${followup.targetAgentId} 失败`, error);
+            this.deps.log(`唤醒会话 ${latest.targetAgentId} 失败`, error);
             continue;
           }
-          await this.markReplies(followup.id, replies, now);
+          await this.markReplies(latest.id, replies, now);
         }
       }
 

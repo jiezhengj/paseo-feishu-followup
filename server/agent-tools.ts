@@ -181,7 +181,7 @@ export function buildFollowupTools(binding: ToolBinding) {
         .map((item, index) => {
           const where = item.chatName || (item.chatType === "p2p" ? "私聊" : "群聊");
           const sender = item.senderName || item.senderId || "未知成员";
-          const body = item.content.replace(/\s+/g, " ").slice(0, 160);
+          const body = item.content.replace(/\s+/g, " ").slice(0, 600);
           return `${index + 1}. [${where}] ${sender}：${body}（${item.status}）`;
         })
         .join("\n");
@@ -194,7 +194,7 @@ export function buildFollowupTools(binding: ToolBinding) {
             chatName: item.chatName,
             chatType: item.chatType,
             senderName: item.senderName,
-            content: item.content.slice(0, 400),
+            content: item.content.slice(0, 6000),
             priority: item.priority,
             status: item.status,
             seenAt: item.seenAt,

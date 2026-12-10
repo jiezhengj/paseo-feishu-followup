@@ -27,8 +27,13 @@ export function buildDispatchPrompt(items: readonly InboxItem[], ownerName = "")
   const lines = items.slice(0, 20).map((item, index) => {
     const sender = item.senderName || item.senderId || "未知成员";
     const where = item.chatName || (item.chatType === "p2p" ? "私聊" : "群聊");
-    const body = item.content.replace(/\s+/g, " ").slice(0, 400);
-    return `${index + 1}. [${where}]（chat_id: ${item.chatId}，message_id: ${item.messageId}）${sender}：${body}`;
+    const trimmed = item.content.trim();
+    const body =
+      trimmed.length > 6000
+        ? `${trimmed.slice(0, 6000)}…（正文过长已截断，请按 message_id 拉取全文）`
+        : trimmed || "（没有文本内容）";
+    const thread = item.threadId ? `，thread_id: ${item.threadId}` : "";
+    return `${index + 1}. [${where}]（chat_id: ${item.chatId}，message_id: ${item.messageId}${thread}）${sender}：\n${body}`;
   });
   const identityHint = ownerName.trim()
     ? `「我是 ${ownerName.trim()} 的 AI 分身」`
