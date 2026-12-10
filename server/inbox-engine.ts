@@ -1,5 +1,5 @@
 import type { FeishuSettingsValues } from "../shared/settings.ts";
-import type { InboxItem, RawLarkMessage } from "../shared/types.ts";
+import type { GroupBinding, InboxItem, RawLarkMessage } from "../shared/types.ts";
 import type { LarkClient, SearchMessagesInput } from "./lark-client.ts";
 import { isQuietHours } from "./quiet-hours.ts";
 import { pruneMutedChats } from "./store.ts";
@@ -70,6 +70,49 @@ export function toInboxItem(message: RawLarkMessage, now: number): InboxItem {
   };
 }
 
+/** The groups that need an extra direct pull because a binding watches every message. */
+export function bindingPullChatIds(
+  bindings: readonly GroupBinding[],
+  mutedChatIds: ReadonlySet<string>,
+): string[] {
+  const ids = new Set<string>();
+  for (const binding of bindings) {
+    if (!binding.enabled || !binding.triggerOnAllMessages) continue;
+    if (binding.chatId === "" || mutedChatIds.has(binding.chatId)) continue;
+    ids.add(binding.chatId);
+  }
+  return [...ids];
+}
+
+/** A binding only answers mentions, only answers all traffic, or both. */
+export function bindingShouldTrigger(binding: GroupBinding, item: InboxItem): boolean {
+  if (!binding.enabled || binding.targetAgentId.trim() === "") return false;
+  if (item.chatType !== "group" || item.chatId !== binding.chatId) return false;
+  return item.isMention ? binding.triggerOnMention : binding.triggerOnAllMessages;
+}
+
+/** Prompt sent to the bound session, including the exact ids an agent may act on. */
+export function buildBindingWakePrompt(item: InboxItem, binding: GroupBinding): string {
+  const sender = item.senderName || item.senderId || "未知成员";
+  const body = item.content.trim().slice(0, 600) || "（没有文本内容）";
+  const link = item.appLink ? `飞书直达链接：${item.appLink}` : "飞书直达链接：无";
+  const instruction =
+    binding.replyMode === "agent_can_reply"
+      ? "该群已授权自动跟进回复，你可以评估后直接通过 `lark-cli` 回复，并在本会话向用户汇报已发内容。"
+      : "请先拟定回复草稿给用户确认，不要直接向飞书发送。";
+  return [
+    `飞书群「${binding.chatName || item.chatName || item.chatId}」有新消息，这个群已经和当前会话长期绑定。`,
+    `群 chat_id：${item.chatId}`,
+    `消息 message_id：${item.messageId}`,
+    link,
+    `发送人：${sender}`,
+    "",
+    body,
+    "",
+    instruction,
+  ].join("\n");
+}
+
 export interface InboxCandidateOptions {
   myOpenId: string;
   includeP2p: boolean;
@@ -87,6 +130,8 @@ export interface InboxCandidateOptions {
   extraIds?: ReadonlySet<string>;
   /** Conversations the user muted; expired ones are removed before polling. */
   mutedChatIds?: ReadonlySet<string>;
+  /** Bound groups whose plain traffic must pass even when the global toggle is off. */
+  bindingChatIds?: ReadonlySet<string>;
 }
 
 export function selectInboxCandidates(
@@ -125,8 +170,9 @@ export function selectInboxCandidates(
     } else if (isMentionMessage(message)) {
       if (!options.includeMentions) continue;
     } else {
-      if (!options.includeGroupMessages) continue;
-      if (!matchesGroupAllowlist(message, options.groupAllowlist ?? [])) continue;
+      const bound = options.bindingChatIds?.has(message.chatId) === true;
+      if (!options.includeGroupMessages && !bound) continue;
+      if (!bound && !matchesGroupAllowlist(message, options.groupAllowlist ?? [])) continue;
     }
 
     chosen.set(message.messageId, message);
@@ -319,6 +365,7 @@ export class InboxEngine {
         });
       }
       const mutedChatIds = new Set(mutedChats.map((item) => item.chatId));
+      const bindings = state.groupBindings;
 
       let myOpenId = state.meta.myOpenId.trim();
       if (myOpenId === "") {
@@ -392,6 +439,24 @@ export class InboxEngine {
         found.push(...groupMessages.map((message) => ({ ...message, mentionedMe: false })));
       }
 
+      // A bound group that watches all traffic needs a direct pull: the global
+      // search only returns mentions, and the global toggle may well be off.
+      const bindingChats = bindingPullChatIds(bindings, mutedChatIds).slice(0, 10);
+      for (const chatId of bindingChats) {
+        try {
+          const messages = await client.listChatMessages({
+            chatId,
+            pageSize: 20,
+            order: "desc",
+            startTime: since,
+            endTime: now,
+          });
+          found.push(...messages.map((message) => ({ ...message, mentionedMe: false })));
+        } catch (error) {
+          this.deps.log(`拉取绑定群消息失败：${chatId}`, error);
+        }
+      }
+
       const knownIds = new Set(state.inboxItems.map((item) => item.messageId));
       const consumed = new Set<string>();
       for (const followup of activeFollowups) {
@@ -409,6 +474,7 @@ export class InboxEngine {
         knownIds,
         consumedByFollowups: consumed,
         mutedChatIds,
+        bindingChatIds: new Set(bindingChats),
       });
 
       if (candidates.length > 0) {
@@ -420,7 +486,11 @@ export class InboxEngine {
           ].slice(-3000);
           draft.cursors.inbox = now;
         });
-        await this.maybeAutoTriage(settings, fresh);
+        const handledByBinding = await this.triggerGroupBindings(fresh, bindings, now);
+        await this.maybeAutoTriage(
+          settings,
+          fresh.filter((item) => !handledByBinding.has(item.messageId)),
+        );
       } else {
         await this.deps.store.update((draft) => {
           draft.cursors.inbox = now;
@@ -438,6 +508,51 @@ export class InboxEngine {
       this.deps.log("搜索飞书消息失败", error);
       return [];
     }
+  }
+
+  /**
+   * Wakes the session bound to each new group message, then records the
+   * dispatch on both the inbox item and the binding counters. A message that
+   * already woke its bound session is never sent through global triage too.
+   */
+  private async triggerGroupBindings(
+    items: readonly InboxItem[],
+    bindings: readonly GroupBinding[],
+    now: number,
+  ): Promise<Set<string>> {
+    const handled = new Set<string>();
+    const perBinding = new Map<string, number>();
+    for (const item of items) {
+      if (item.chatType !== "group") continue;
+      const binding = bindings.find((candidate) => candidate.chatId === item.chatId);
+      if (!binding || !bindingShouldTrigger(binding, item)) continue;
+      try {
+        await this.deps.wake(binding.targetAgentId, buildBindingWakePrompt(item, binding));
+      } catch (error) {
+        this.deps.log(`唤起绑定会话失败：${binding.chatId}`, error);
+        continue;
+      }
+      handled.add(item.messageId);
+      const key = binding.id;
+      perBinding.set(key, (perBinding.get(key) ?? 0) + 1);
+    }
+    if (handled.size === 0) return handled;
+    await this.deps.store.update((draft) => {
+      for (const item of draft.inboxItems) {
+        if (!handled.has(item.messageId)) continue;
+        item.dispatchedAt = now;
+        const binding = bindings.find((candidate) => candidate.chatId === item.chatId);
+        item.dispatchedAgentId = binding?.targetAgentId ?? item.dispatchedAgentId;
+      }
+      for (const binding of draft.groupBindings) {
+        const count = perBinding.get(binding.id);
+        if (!count) continue;
+        binding.lastTriggeredAt = now;
+        binding.triggerCount += count;
+        binding.updatedAt = now;
+      }
+    });
+    return handled;
   }
 
   private async maybeAutoTriage(

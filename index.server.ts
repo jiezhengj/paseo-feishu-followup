@@ -14,6 +14,8 @@ import {
   stateStream,
   testConnection,
   unmuteChat,
+  upsertGroupBinding,
+  removeGroupBinding,
 } from "./shared/contracts.ts";
 import { feishuSettings } from "./shared/settings.ts";
 import { FEISHU_SYSTEM_PROMPT, buildFollowupTools } from "./server/agent-tools.ts";
@@ -79,6 +81,10 @@ export default function contribute(server: PluginServerContext) {
   );
 
   server.handle(unmuteChat, async (input) => service.unmuteChat(input.chatId));
+
+  server.handle(upsertGroupBinding, async (input) => service.upsertGroupBinding(input));
+
+  server.handle(removeGroupBinding, async (input) => service.removeGroupBinding(input));
 
   server.handle(dispatchInboxToAgent, async (input) =>
     service.dispatchToAgent(input.messageIds, input.agentId, input.alsoFollowup),

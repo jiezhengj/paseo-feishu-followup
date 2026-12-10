@@ -50,6 +50,23 @@ export const mutedChatSchema = z.object({
   expiresAt: z.number().nullable(),
 });
 
+export const groupReplyModeSchema = z.enum(["draft_only", "agent_can_reply"]);
+
+export const groupBindingSchema = z.object({
+  id: z.string(),
+  chatId: z.string(),
+  chatName: z.string(),
+  targetAgentId: z.string(),
+  enabled: z.boolean(),
+  triggerOnMention: z.boolean(),
+  triggerOnAllMessages: z.boolean(),
+  replyMode: groupReplyModeSchema,
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  lastTriggeredAt: z.number().nullable(),
+  triggerCount: z.number(),
+});
+
 export const connectionSchema = z.object({
   status: z.enum(["unknown", "ready", "error"]),
   message: z.string(),
@@ -75,6 +92,7 @@ export const publicStateSchema = z.object({
   followupEnabled: z.boolean(),
   inboxEnabled: z.boolean(),
   mutedChats: z.array(mutedChatSchema),
+  groupBindings: z.array(groupBindingSchema),
   quietHours: z.object({
     enabled: z.boolean(),
     active: z.boolean(),
@@ -86,6 +104,7 @@ export const publicStateSchema = z.object({
 export type PublicFollowup = z.infer<typeof followupSchema>;
 export type PublicInboxItem = z.infer<typeof inboxItemSchema>;
 export type PublicMutedChat = z.infer<typeof mutedChatSchema>;
+export type PublicGroupBinding = z.infer<typeof groupBindingSchema>;
 export type PublicState = z.infer<typeof publicStateSchema>;
 
 export const triageProfileSchema = z.object({
@@ -190,6 +209,29 @@ export const muteChat = defineRpc({
 export const unmuteChat = defineRpc({
   name: "feishu-followup.unmute-chat",
   input: z.object({ chatId: z.string().min(1) }),
+  output: actionResultSchema,
+});
+
+export const upsertGroupBinding = defineRpc({
+  name: "feishu-followup.upsert-group-binding",
+  input: z.object({
+    chatId: z.string().min(1),
+    chatName: z.string().default(""),
+    targetAgentId: z.string().min(1),
+    enabled: z.boolean().optional(),
+    triggerOnMention: z.boolean().optional(),
+    triggerOnAllMessages: z.boolean().optional(),
+    replyMode: groupReplyModeSchema.optional(),
+  }),
+  output: actionResultSchema,
+});
+
+export const removeGroupBinding = defineRpc({
+  name: "feishu-followup.remove-group-binding",
+  input: z.object({
+    chatId: z.string().optional(),
+    id: z.string().optional(),
+  }),
   output: actionResultSchema,
 });
 

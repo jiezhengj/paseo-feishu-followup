@@ -3,6 +3,8 @@ import { DEFAULT_SETTINGS, type FeishuSettingsValues } from "../shared/settings.
 import type {
   ConnectionState,
   FeishuFollowup,
+  GroupBinding,
+  GroupReplyMode,
   InboxItem,
   InboxStatus,
   MutedChat,
@@ -255,6 +257,7 @@ export class FeishuFollowupService {
       followupEnabled: settings.followupEnabled,
       inboxEnabled: settings.inboxEnabled,
       mutedChats: state.mutedChats.map((item) => ({ ...item })),
+      groupBindings: state.groupBindings.map((item) => ({ ...item })),
       quietHours: {
         enabled: settings.quietHoursEnabled,
         active:
@@ -599,6 +602,82 @@ export class FeishuFollowupService {
     };
   }
 
+  async upsertGroupBinding(input: {
+    chatId: string;
+    chatName?: string;
+    targetAgentId: string;
+    enabled?: boolean;
+    triggerOnMention?: boolean;
+    triggerOnAllMessages?: boolean;
+    replyMode?: GroupReplyMode;
+  }): Promise<{ ok: boolean; message: string; state: PublicState }> {
+    const chatId = input.chatId.trim();
+    const targetAgentId = input.targetAgentId.trim();
+    if (!chatId || !targetAgentId) {
+      return { ok: false, message: "群 id 和目标会话都不能为空", state: await this.state() };
+    }
+    const now = this.now();
+    let name = (input.chatName ?? "").trim();
+    let created = false;
+    await this.store.update((draft) => {
+      const existing = draft.groupBindings.find((item) => item.chatId === chatId);
+      if (!name) {
+        name =
+          existing?.chatName ||
+          draft.inboxItems.find((item) => item.chatId === chatId)?.chatName ||
+          chatId;
+      }
+      const merged: GroupBinding = {
+        id: existing?.id ?? `binding_${randomUUID().slice(0, 8)}`,
+        chatId,
+        chatName: name,
+        targetAgentId,
+        enabled: input.enabled ?? existing?.enabled ?? true,
+        triggerOnMention: input.triggerOnMention ?? existing?.triggerOnMention ?? true,
+        triggerOnAllMessages: input.triggerOnAllMessages ?? existing?.triggerOnAllMessages ?? false,
+        replyMode: input.replyMode ?? existing?.replyMode ?? "draft_only",
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+        lastTriggeredAt: existing?.lastTriggeredAt ?? null,
+        triggerCount: existing?.triggerCount ?? 0,
+      };
+      draft.groupBindings = [
+        ...draft.groupBindings.filter((item) => item.chatId !== chatId),
+        merged,
+      ];
+      created = !existing;
+    });
+    return {
+      ok: true,
+      message: created ? `已绑定 ${name || chatId}` : `已更新 ${name || chatId} 的绑定`,
+      state: await this.state(),
+    };
+  }
+
+  async removeGroupBinding(input: {
+    chatId?: string;
+    id?: string;
+  }): Promise<{ ok: boolean; message: string; state: PublicState }> {
+    const chatId = (input.chatId ?? "").trim();
+    const id = (input.id ?? "").trim();
+    if (!chatId && !id) {
+      return { ok: false, message: "缺少群 id 或绑定 id", state: await this.state() };
+    }
+    let removed = false;
+    await this.store.update((draft) => {
+      const before = draft.groupBindings.length;
+      draft.groupBindings = draft.groupBindings.filter(
+        (item) => !(chatId ? item.chatId === chatId : item.id === id),
+      );
+      removed = draft.groupBindings.length !== before;
+    });
+    return {
+      ok: removed,
+      message: removed ? "已解除群绑定" : "没有找到对应的群绑定",
+      state: await this.state(),
+    };
+  }
+
   async listFollowups(includeClosed = true, targetAgentId?: string): Promise<FeishuFollowup[]> {
     await this.store.load();
     return this.store
@@ -788,7 +867,9 @@ export class FeishuFollowupService {
     const api = this.getPaseo();
     if (!api) throw new Error("Paseo 会话未连接");
 
-    const profileId = text(request.profileId) || settings.triageProfileId.trim();
+    const explicitProfile = text(request.profileId);
+    const explicitModelChoice = Boolean(text(request.provider) || text(request.model));
+    const profileId = explicitProfile || (explicitModelChoice ? "" : settings.triageProfileId.trim());
     let profile: PublicTriageProfile | null = null;
     if (profileId) {
       const options = await this.listTriageOptions();
@@ -796,8 +877,16 @@ export class FeishuFollowupService {
       if (!profile) throw new Error(`找不到智能体模板 ${profileId}，请重新选择`);
     }
 
-    const provider = (profile?.provider || text(request.provider) || settings.triageProvider).trim();
-    const model = (profile?.model || text(request.model) || settings.triageModel).trim();
+    const provider = (
+      profile?.provider ||
+      text(request.provider) ||
+      (explicitModelChoice ? "" : settings.triageProvider)
+    ).trim();
+    const model = (
+      profile?.model ||
+      text(request.model) ||
+      (explicitModelChoice ? "" : settings.triageModel)
+    ).trim();
 
     const requestedWorkspace =
       text(request.workspaceId) || settings.inboxAutoTriageWorkspaceId.trim();
@@ -835,8 +924,12 @@ export class FeishuFollowupService {
     }
 
     const prompt = buildTriagePrompt(target);
+    const hasExplicitSessionOverride = Boolean(
+      text(options.profileId) || text(options.provider) || text(options.model),
+    );
     const requestedAgentId =
-      text(options.agentId) || settings.inboxAutoTriageTargetAgentId.trim();
+      text(options.agentId) ||
+      (hasExplicitSessionOverride ? "" : settings.inboxAutoTriageTargetAgentId.trim());
 
     if (requestedAgentId) {
       await this.waker.wake(requestedAgentId, prompt);

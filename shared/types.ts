@@ -99,6 +99,27 @@ export interface MutedChat {
   expiresAt: number | null;
 }
 
+/** How a bound group session is allowed to answer. */
+export type GroupReplyMode = "draft_only" | "agent_can_reply";
+
+/** A long lived link between one Feishu group and one Paseo session. */
+export interface GroupBinding {
+  id: string;
+  chatId: string;
+  chatName: string;
+  targetAgentId: string;
+  enabled: boolean;
+  /** Wake the bound session when someone mentions me in the group. */
+  triggerOnMention: boolean;
+  /** Also collect and wake for messages that do not mention me. */
+  triggerOnAllMessages: boolean;
+  replyMode: GroupReplyMode;
+  createdAt: number;
+  updatedAt: number;
+  lastTriggeredAt: number | null;
+  triggerCount: number;
+}
+
 export interface StoreMeta {
   myOpenId: string;
   myName: string;
@@ -115,5 +136,7 @@ export interface StoredState {
   cursors: Record<string, number>;
   /** Conversations excluded from the inbox until their mute expires. */
   mutedChats: MutedChat[];
+  /** Groups with a long lived session binding. */
+  groupBindings: GroupBinding[];
   meta: StoreMeta;
 }

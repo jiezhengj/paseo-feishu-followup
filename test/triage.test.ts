@@ -333,3 +333,28 @@ test("dispatching new agents stays tied to the chosen workspace, not triage sett
     await cleanup();
   }
 });
+
+test("temporary provider and model override saved profile and target agent settings", async () => {
+  const { service, calls, wakes, cleanup } = await buildService(
+    {
+      triageProfileId: "p1",
+      inboxAutoTriageTargetAgentId: "agent-saved",
+    },
+    {
+      profiles: [{ id: "p1", name: "省钱模板", provider: "pi", model: "small" }],
+    },
+  );
+  try {
+    const result = await service.runTriage({
+      provider: "codex",
+      model: "today-special",
+    });
+    assert.equal(result.ok, true, result.message);
+    assert.equal(wakes.length, 0);
+    assert.equal(calls.length, 1);
+    const options = calls[0]?.options as { config: Record<string, unknown> };
+    assert.deepEqual(options.config, { provider: "codex", model: "today-special" });
+  } finally {
+    await cleanup();
+  }
+});

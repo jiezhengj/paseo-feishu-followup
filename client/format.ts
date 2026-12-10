@@ -50,3 +50,9 @@ export function chatKindLabel(chatType: string, isMention: boolean): string {
   if (isMention) return "群 @我";
   return "群动态";
 }
+
+export function shortId(id: string, length = 8): string {
+  const clean = id.trim();
+  if (!clean) return "";
+  return clean.length <= length ? clean : clean.slice(0, length);
+}

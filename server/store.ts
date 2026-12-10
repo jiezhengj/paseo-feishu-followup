@@ -5,6 +5,8 @@ import type {
   ChatKind,
   FeishuFollowup,
   FollowupStatus,
+  GroupBinding,
+  GroupReplyMode,
   InboxItem,
   InboxPriority,
   InboxStatus,
@@ -20,6 +22,7 @@ const FOLLOWUP_STATUSES: readonly FollowupStatus[] = ["active", "timed_out", "cl
 const INBOX_STATUSES: readonly InboxStatus[] = ["new", "done", "ignored"];
 const PRIORITIES: readonly InboxPriority[] = ["high", "medium", "low"];
 const CHAT_KINDS: readonly ChatKind[] = ["p2p", "group", "unknown"];
+const REPLY_MODES: readonly GroupReplyMode[] = ["draft_only", "agent_can_reply"];
 
 export function resolveStateFile(env: NodeJS.ProcessEnv = process.env): string {
   const home = (env.PASEO_HOME ?? "").trim() || join(homedir(), ".paseo");
@@ -34,6 +37,7 @@ export function createEmptyState(): StoredState {
     seenMessageIds: [],
     cursors: {},
     mutedChats: [],
+    groupBindings: [],
     meta: { myOpenId: "", myName: "", updatedAt: 0 },
   };
 }
@@ -127,6 +131,38 @@ function coerceMutedChat(value: unknown): MutedChat | null {
   };
 }
 
+function coerceGroupBinding(value: unknown): GroupBinding | null {
+  if (!isRecord(value)) return null;
+  const chatId = stringOf(value.chatId);
+  const targetAgentId = stringOf(value.targetAgentId);
+  if (!chatId || !targetAgentId) return null;
+  const id = stringOf(value.id) || `binding_${chatId}`;
+  return {
+    id,
+    chatId,
+    chatName: stringOf(value.chatName),
+    targetAgentId,
+    enabled: value.enabled !== false,
+    triggerOnMention: value.triggerOnMention !== false,
+    triggerOnAllMessages: value.triggerOnAllMessages === true,
+    replyMode: oneOf(value.replyMode, REPLY_MODES, "draft_only"),
+    createdAt: numberOf(value.createdAt),
+    updatedAt: numberOf(value.updatedAt),
+    lastTriggeredAt: nullableNumber(value.lastTriggeredAt),
+    triggerCount: numberOf(value.triggerCount),
+  };
+}
+
+/** Keeps the first binding per chat so a hand edited state file cannot double trigger. */
+function dedupeBindings(bindings: GroupBinding[]): GroupBinding[] {
+  const seen = new Set<string>();
+  return bindings.filter((binding) => {
+    if (seen.has(binding.chatId)) return false;
+    seen.add(binding.chatId);
+    return true;
+  });
+}
+
 export function coerceState(value: unknown): StoredState {
   if (!isRecord(value)) return createEmptyState();
   const cursors: Record<string, number> = {};
@@ -151,6 +187,13 @@ export function coerceState(value: unknown): StoredState {
           .map(coerceMutedChat)
           .filter((item): item is MutedChat => item !== null)
       : [],
+    groupBindings: dedupeBindings(
+      Array.isArray(value.groupBindings)
+        ? value.groupBindings
+            .map(coerceGroupBinding)
+            .filter((item): item is GroupBinding => item !== null)
+        : [],
+    ),
     meta: {
       myOpenId: stringOf(meta.myOpenId),
       myName: stringOf(meta.myName),

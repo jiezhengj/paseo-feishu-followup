@@ -40,6 +40,8 @@ interface StoredState {
   inboxItems: InboxItem[];
   seenMessageIds: string[];
   cursors: Record<string, number>;
+  mutedChats: MutedChat[];
+  groupBindings: GroupBinding[];
   meta: { myOpenId: string; myName: string; updatedAt: number };
 }
 ```
@@ -57,6 +59,20 @@ interface StoredState {
 | `timeoutNotifiedAt` | 非空表示已经提醒过，不再重复 |
 
 `InboxItem` 用 `messageId` 作为主键，`priority` 分三级：`high`（私聊）、`medium`（群里 @我）、`low`（群里未 @我）。`status` 为 `new` / `done` / `ignored`。`isMention` 只在群里命中 @ 时为真，普通群消息称为群动态。`triagedAt` 与 `dispatchedAgentId` 记录自动或手动派发的结果。
+
+`MutedChat` 记录 `chatId`、`chatName`、`mutedAt` 与 `expiresAt`，`null` 表示永久静默。
+
+`GroupBinding` 把飞书群和 Paseo 会话长期绑定：
+
+| 字段 | 用途 |
+| --- | --- |
+| `chatId` / `chatName` | 绑定的群，`chatId` 是唯一键 |
+| `targetAgentId` | 触发器唤醒的 Paseo 会话 |
+| `enabled` | 停用后完全不再触发，但保留配置 |
+| `triggerOnMention` | 群里 @我 时是否唤醒，默认 `true` |
+| `triggerOnAllMessages` | 群里未 @我 的消息是否也落收件箱并唤醒，默认 `false` |
+| `replyMode` | `draft_only`（默认，只拟草稿）或 `agent_can_reply`（授权 Agent 直接回复） |
+| `lastTriggeredAt` / `triggerCount` | 最近一次触发时间与累计触发次数，用于界面展示 |
 
 # lark-cli 契约
 
@@ -121,6 +137,8 @@ interface StoredState {
 11. 派发后继续跟进：`dispatch-inbox-to-agent` 与 `dispatch-inbox-to-new-agent` 接受可选 `alsoFollowup`，默认 `false` 保持兼容，界面弹窗默认勾选后传 `true`。为涉及的去重 `chatId`（群消息附带 `threadId`）建立指向目标会话的跟进，基线就是本次派发的消息 id。同一 `chatId + threadId` 已存在活跃跟进时，相同目标只更新名称，不同目标先把旧记录标为 `closed` 并保留，再新建。
 12. 待办梳理与消息派发是两条独立路径：`run-ai-triage` 只决定由谁整理这批消息，`dispatch-inbox-to-agent` 与 `dispatch-inbox-to-new-agent` 仍然只使用调用方传入的会话或工作区。移植时不要复用同一个可变的「当前目标」变量。
 
+13. 群长期绑定：每轮先算出 `bindingPullChatIds(bindings, mutedChatIds)`，只包含 `enabled && triggerOnAllMessages` 且未静默的群。对这些群逐个调用 `listChatMessages({ chatId, pageSize: 20, order: "desc", startTime, endTime })` 直接补拉，不受全局群动态开关与白名单限制。拿到的新条目和普通候选一起落盘，然后对每条新条目用 `bindingShouldTrigger` 判断：群消息按 `isMention` 选择 `triggerOnMention` 或 `triggerOnAllMessages`，只有命中的绑定才唤醒 `targetAgentId`。唤醒成功后写 `dispatchedAt` 与 `dispatchedAgentId`，更新绑定的 `lastTriggeredAt` 与 `triggerCount`，并把该消息 id 从本轮自动分诊的候选里剔除，避免一次消息被两条路径处理。解绑、停用或静默都只影响后续触发，已落盘条目保留。
+
 两个引擎都允许 `pollOnce()` 被手动调用，界面上的「刷新」和测试都依赖这一点。定时器用 `setTimeout` 递归调度，并调用 `.unref()`，避免阻塞进程退出。
 
 # 生命周期与静默的边界
@@ -130,6 +148,14 @@ interface StoredState {
 - 恢复跟进不重建记录，保留原 `id` 与历史，只重置计数与结束标记。
 - 静默是收件箱侧的过滤器，不阻止已存在的跟进继续唤醒；两者不要共用一个状态字段。
 - 所有时间比较使用注入的 `now()`，测试里可以自由推进时钟。
+
+# 群绑定的边界
+
+- 绑定是群级别的，不区分话题。同一个群只允许一个绑定，`upsert` 以 `chatId` 去重。
+- 绑定触发不产生跟进记录：它是一次性的唤醒，收件箱条目本身就是留痕。需要持续等待回复时仍由 Agent 自己登记定向跟进。
+- 允许直接回复只改变提示词里的授权措辞，发送动作由被唤醒的 Agent 通过 `lark-cli` 完成，插件本身没有发送路径。
+- 绑定群的消息仍经过同一套过滤：自己发的、已见、已被活跃跟进消费、机器人、静默都会拦下。
+- 自动分诊与绑定触发互斥：绑定已经处理的消息不再进入分诊提示词。
 
 # 唤醒适配层
 

@@ -1,6 +1,6 @@
 一个面向 [Paseo](https://github.com/getpaseo/paseo) 的开源插件：让 Agent 跟踪飞书 / Lark 里的定向回复并在原会话自动唤醒，同时把私聊与群里 @我 的消息汇总到 Paseo 侧边栏收件箱。
 
-插件只调用官方 `lark-cli` 的只读命令，固定使用用户身份，不注册机器人，不代发任何飞书消息。
+插件只调用官方 `lark-cli` 的只读命令，固定使用用户身份，不注册机器人，也不代发任何飞书消息。只有在你显式允许的群里，被唤醒的 Agent 才可能按你的授权通过 `lark-cli` 回复。
 
 # 功能
 
@@ -9,6 +9,7 @@
 - 被动收件箱：按间隔收集私聊与群 @我 消息，可选收集普通群动态，区分三级优先级，可标记已办、忽略、派给已有会话或新建会话。
 - 派发即跟进：派发收件箱消息时默认勾选「同时持续跟进该对话后续回复」，一次操作完成派发与登记。
 - 静默对话：对噪音群选择 24 小时或永久静默，静默期不影响跟进与历史记录。
+- 群长期绑定：把一个飞书群绑定到一个 Paseo 会话，`@我` 或群内新消息可自动唤醒该会话，默认只拟草稿，也可以显式允许直接回复。
 - 离线回捞：关闭 Paseo 或休眠后重新打开，按设置的时间上限补回错过的消息。
 - 可控开销：没有进行中的跟进时不排定时器、不发请求；收件箱可整体关闭。
 - 免打扰：支持同一天和跨午夜的时段，可选择同时暂停跟进检查。
@@ -21,6 +22,15 @@
 - 轮次上限默认开启。累计唤醒达到上限后提醒一次并标记 `closed`，可在面板点「恢复跟进」继续。
 - 同一个 `chatId + threadId` 只保留一条活跃跟进。目标相同时更新名称，目标不同时旧记录标为 `closed` 并保留，新记录指向新会话。
 - 「结束本次跟进」不会静默对话；静默是独立能力，支持 24 小时或永久，并按会话生效。
+
+# 群长期绑定
+
+- 绑定入口有两处：群消息卡片上的「绑定会话」，以及设置页的「群长期绑定」分组。
+- 每个群只能绑定一个 Paseo 会话，绑定后长期有效，直到停用或解绑。
+- 触发开关彼此独立：`@我 时自动唤醒` 默认开启，`未 @我 也进收件箱并唤醒` 默认关闭。后者开启后，即使全局的群动态开关关闭，插件也会单独拉取该群的新消息。
+- 回复模式默认「仅拟草稿」，唤醒提示词要求 Agent 先给草稿等用户确认；选择「允许直接回复」后，提示词才会授权 Agent 通过 `lark-cli` 直接回复并汇报。
+- 绑定群的消息仍会完整进入收件箱，被唤醒的条目在「已处理」里带有投递会话，可追溯。
+- 命中绑定后不会再触发全局自动分诊；静默或解绑会立即停止该群的自动唤醒。
 
 # 安装
 
@@ -97,12 +107,12 @@ Agent 会调用插件注入的四个工具：
 | `list_feishu_followups` | 列出进行中或历史跟进 |
 | `list_feishu_inbox` | 查看收件箱条目 |
 
-也可以打开侧边栏的「飞书跟进」页面手动操作：刷新、筛选、标为已办或忽略、派给已有会话、新建会话、跳转原会话、结束跟进。
+也可以打开侧边栏的「飞书跟进」页面手动操作：刷新、筛选、标为已办或忽略、派给已有会话、新建会话、绑定群、跳转原会话、结束跟进。
 
 # 权限与隐私
 
 - 只使用 `lark-cli` 的用户态只读命令：`whoami`、`im +chat-messages-list`、`im +messages-search`、`im +messages-read-status`。
-- 不发送、回复、撤回或删除飞书消息。
+- 插件自身不发送、回复、撤回或删除飞书消息。被唤醒的 Agent 只有在群绑定选择「允许直接回复」时，才会按该授权调用 `lark-cli` 回复。
 - 不读取通讯录、日历、文档或云盘。
 - 跟进、收件箱条目、游标和已见消息 id 保存在本机 `Paseo 数据目录/plugin-data/paseo-feishu-followup/state.json`，文件权限为 `0600`。
 - 插件日志只包含会话 id 和错误原因，不记录完整消息正文。
@@ -134,7 +144,7 @@ docs/                  跨 Harness 移植文档
 
 # English
 
-`paseo-feishu-followup` is an open source Paseo plugin that watches Feishu / Lark conversations through the official `lark-cli`, wakes the originating Paseo agent when a tracked conversation gets a reply, and keeps a configurable inbox for direct messages and group mentions. It only reads messages with a user identity, never sends anything on your behalf, and stores all state locally under the Paseo plugin data directory.
+`paseo-feishu-followup` is an open source Paseo plugin that watches Feishu / Lark conversations through the official `lark-cli`, wakes the originating Paseo agent when a tracked conversation gets a reply, and keeps a configurable inbox for direct messages and group mentions. It only reads messages with a user identity, keeps the plugin itself from sending anything on your behalf, and stores all state locally under the Paseo plugin data directory. An optional group binding can wake a Paseo agent for a long lived Feishu group, with a draft only default and an explicit opt in before the agent may reply through `lark-cli`.
 
 # License
 

@@ -1,6 +1,14 @@
 import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { useAgent, useAgents, useRpc, useSubscription, useWorkspace, useWorkspaces } from "@getpaseo/plugin/client";
+import {
+  useAgent,
+  useAgents,
+  useRpc,
+  useSettings,
+  useSubscription,
+  useWorkspace,
+  useWorkspaces,
+} from "@getpaseo/plugin/client";
 import type { AgentRef, PluginScreenProps, WorkspaceRef } from "@getpaseo/plugin/client";
 import {
   ExternalLink,
@@ -21,17 +29,21 @@ import {
   markInboxItem,
   muteChat,
   refreshNow,
+  removeGroupBinding,
   reopenFollowup,
-  unmuteChat,
   runAiTriage,
   stateStream,
+  unmuteChat,
+  upsertGroupBinding,
 } from "../shared/contracts.ts";
 import type {
   PublicFollowup,
+  PublicGroupBinding,
   PublicInboxItem,
   PublicState,
   TriageOptions,
 } from "../shared/contracts.ts";
+import { feishuSettings } from "../shared/settings.ts";
 import type { ActionOutcome } from "../shared/types.ts";
 import {
   chatKindLabel,
@@ -40,13 +52,15 @@ import {
   formatRelativeTime,
   inboxStatusLabel,
   previewText,
+  shortId,
   sourceLabel,
 } from "./format.ts";
 
 type Tab = "inbox" | "followups";
 type Filter = "all" | "high" | "mention" | "group" | "handled";
+type TriageMode = "profile" | "model" | "agent" | "none";
 
-const SURFACE_GAP = 10;
+const SURFACE_GAP = 12;
 
 function Badge({
   theme,
@@ -55,7 +69,7 @@ function Badge({
 }: {
   theme: PluginTheme;
   text: string;
-  tone?: "muted" | "accent" | "warning" | "success";
+  tone?: "muted" | "accent" | "warning" | "success" | "danger";
 }) {
   const color =
     tone === "accent"
@@ -64,7 +78,10 @@ function Badge({
         ? theme.colors.statusWarning
         : tone === "success"
           ? theme.colors.statusSuccess
-          : theme.colors.foregroundMuted;
+          : tone === "danger"
+            ? theme.colors.statusDanger
+            : theme.colors.foregroundMuted;
+  const borderColor = tone === "muted" ? theme.colors.border : color;
   return (
     <View
       style={{
@@ -72,7 +89,8 @@ function Badge({
         paddingVertical: 2,
         borderRadius: 6,
         borderWidth: 1,
-        borderColor: color,
+        borderColor,
+        backgroundColor: theme.colors.surface2,
       }}
     >
       <Text style={{ color, fontSize: 11, fontWeight: "600" }}>{text}</Text>
@@ -86,23 +104,35 @@ function ActionButton({
   icon,
   onPress,
   disabled,
-  tone,
+  tone = "muted",
 }: {
   theme: PluginTheme;
   label: string;
   icon?: string;
   onPress(): void;
   disabled?: boolean;
-  tone?: "primary" | "muted" | "danger";
+  tone?: "primary" | "muted" | "subtle" | "danger";
 }) {
   const color =
     tone === "primary"
       ? theme.colors.accentForeground
       : tone === "danger"
         ? theme.colors.statusDanger
-        : theme.colors.foreground;
+        : tone === "subtle"
+          ? theme.colors.foregroundMuted
+          : theme.colors.foreground;
   const background =
-    tone === "primary" ? theme.colors.accent : theme.colors.surface2;
+    tone === "primary"
+      ? theme.colors.accent
+      : tone === "subtle"
+        ? theme.colors.surface0
+        : theme.colors.surface2;
+  const borderColor =
+    tone === "primary"
+      ? theme.colors.accent
+      : tone === "danger"
+        ? theme.colors.statusDanger
+        : theme.colors.border;
   return (
     <Pressable
       accessibilityRole="button"
@@ -113,9 +143,11 @@ function ActionButton({
         flexDirection: "row",
         alignItems: "center",
         gap: 5,
-        paddingHorizontal: 10,
-        paddingVertical: 6,
+        paddingHorizontal: tone === "subtle" ? 9 : 11,
+        paddingVertical: tone === "subtle" ? 5 : 6,
         borderRadius: 8,
+        borderWidth: 1,
+        borderColor,
         backgroundColor: background,
         opacity: disabled ? 0.5 : 1,
       }}
@@ -124,6 +156,31 @@ function ActionButton({
       <Text style={{ color, fontSize: 12, fontWeight: "600" }}>{label}</Text>
     </Pressable>
   );
+}
+
+function ResolvedAgentTitle({
+  agentId,
+  fallbackLabel = "已归档会话",
+}: {
+  agentId: string;
+  fallbackLabel?: string;
+}) {
+  const agent = useAgent(agentId);
+  const title = agent?.title?.trim();
+  if (title) return <Text>{title}</Text>;
+  const short = shortId(agentId);
+  return <Text>{short ? `${fallbackLabel} (${short})` : fallbackLabel}</Text>;
+}
+
+function AgentTitle({
+  agentId,
+  fallbackLabel = "已归档会话",
+}: {
+  agentId: string;
+  fallbackLabel?: string;
+}) {
+  if (!agentId.trim()) return <Text>{fallbackLabel}</Text>;
+  return <ResolvedAgentTitle agentId={agentId} fallbackLabel={fallbackLabel} />;
 }
 
 function FollowupCheckbox({
@@ -177,9 +234,11 @@ function Chip({
       accessibilityState={{ selected: active }}
       onPress={onPress}
       style={{
-        paddingHorizontal: 10,
+        paddingHorizontal: 11,
         paddingVertical: 5,
         borderRadius: 999,
+        borderWidth: 1,
+        borderColor: active ? theme.colors.accent : theme.colors.border,
         backgroundColor: active ? theme.colors.accent : theme.colors.surface2,
       }}
     >
@@ -199,14 +258,16 @@ function Chip({
 function AgentOption({
   theme,
   agentRef,
+  selected = false,
   onPress,
 }: {
   theme: PluginTheme;
   agentRef: AgentRef;
+  selected?: boolean;
   onPress(): void;
 }) {
   const agent = useAgent(agentRef);
-  const title = agent?.title?.trim() || agentRef.id;
+  const title = agent?.title?.trim() || `会话 ${shortId(agentRef.id)}`;
   const detail = [agent?.provider, agent?.cwd].filter((part) => Boolean(part)).join(" · ");
   return (
     <Pressable
@@ -214,16 +275,23 @@ function AgentOption({
       style={{
         padding: 12,
         borderRadius: 10,
-        backgroundColor: theme.colors.surface1,
-        gap: 3,
+        borderWidth: 1,
+        borderColor: selected ? theme.colors.accent : theme.colors.border,
+        backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface1,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 10,
       }}
     >
-      <Text style={{ color: theme.colors.foreground, fontSize: 14 }} numberOfLines={1}>
-        {title}
-      </Text>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }} numberOfLines={1}>
-        {detail || agentRef.id}
-      </Text>
+      <View style={{ flex: 1, gap: 3 }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }} numberOfLines={1}>
+          {title}
+        </Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }} numberOfLines={1}>
+          {detail || `ID: ${shortId(agentRef.id)}`}
+        </Text>
+      </View>
+      {selected ? <Icon name="Check" size={16} color={theme.colors.accent} /> : null}
     </Pressable>
   );
 }
@@ -238,7 +306,7 @@ function WorkspaceOption({
   onPress(): void;
 }) {
   const workspace = useWorkspace(workspaceRef);
-  const title = workspace?.title?.trim() || workspace?.name || workspaceRef.id;
+  const title = workspace?.title?.trim() || workspace?.name || `工作区 ${shortId(workspaceRef.id)}`;
   const detail = workspace
     ? [workspace.projectDisplayName, workspace.directory].filter(Boolean).join(" · ")
     : "";
@@ -248,16 +316,70 @@ function WorkspaceOption({
       style={{
         padding: 12,
         borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
         backgroundColor: theme.colors.surface1,
         gap: 3,
       }}
     >
-      <Text style={{ color: theme.colors.foreground, fontSize: 14 }} numberOfLines={1}>
+      <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }} numberOfLines={1}>
         {title}
       </Text>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }} numberOfLines={1}>
-        {detail || workspaceRef.id}
+        {detail || `ID: ${shortId(workspaceRef.id)}`}
       </Text>
+    </Pressable>
+  );
+}
+
+function WorkspaceChip({
+  theme,
+  workspaceRef,
+  active,
+  onPress,
+}: {
+  theme: PluginTheme;
+  workspaceRef: WorkspaceRef;
+  active: boolean;
+  onPress(): void;
+}) {
+  const workspace = useWorkspace(workspaceRef);
+  const label = workspace?.title?.trim() || workspace?.name || shortId(workspaceRef.id);
+  return <ChoiceChip theme={theme} label={label} active={active} onPress={onPress} />;
+}
+
+function ToggleLine({
+  theme,
+  label,
+  hint,
+  value,
+  onChange,
+}: {
+  theme: PluginTheme;
+  label: string;
+  hint?: string;
+  value: boolean;
+  onChange(next: boolean): void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="checkbox"
+      accessibilityState={{ checked: value }}
+      accessibilityLabel={label}
+      onPress={() => onChange(!value)}
+      style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 4 }}
+    >
+      <Icon
+        name={value ? "CheckSquare" : "Square"}
+        size={16}
+        color={value ? theme.colors.accent : theme.colors.foregroundMuted}
+      />
+      <View style={{ flex: 1 }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>{label}</Text>
+        {hint ? (
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{hint}</Text>
+        ) : null}
+      </View>
     </Pressable>
   );
 }
@@ -289,12 +411,74 @@ function ChoiceChip({
         style={{
           color: active ? theme.colors.accentForeground : theme.colors.foreground,
           fontSize: 12,
+          fontWeight: active ? "600" : "500",
         }}
         numberOfLines={1}
       >
         {label}
       </Text>
     </Pressable>
+  );
+}
+
+function EmptyCard({
+  theme,
+  icon,
+  title,
+  description,
+  actions,
+}: {
+  theme: PluginTheme;
+  icon: string;
+  title: string;
+  description: string;
+  actions?: React.ReactNode;
+}) {
+  return (
+    <View
+      style={{
+        padding: 24,
+        borderRadius: 14,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        alignItems: "center",
+        gap: 10,
+      }}
+    >
+      <View
+        style={{
+          width: 40,
+          height: 40,
+          borderRadius: 20,
+          backgroundColor: theme.colors.surface2,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <Icon name={icon} size={18} color={theme.colors.foregroundMuted} />
+      </View>
+      <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "600", textAlign: "center" }}>
+        {title}
+      </Text>
+      <Text
+        style={{
+          color: theme.colors.foregroundMuted,
+          fontSize: 12,
+          lineHeight: 18,
+          textAlign: "center",
+        }}
+      >
+        {description}
+      </Text>
+      {actions ? (
+        <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap", justifyContent: "center", marginTop: 4 }}>
+          {actions}
+        </View>
+      ) : null}
+    </View>
   );
 }
 
@@ -305,17 +489,27 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
   const [pickTargets, setPickTargets] = useState<string[]>([]);
   const [triagePicker, setTriagePicker] = useState(false);
   const [triageOptions, setTriageOptions] = useState<TriageOptions | null>(null);
+  const [triageMode, setTriageMode] = useState<TriageMode>("none");
+  const [triageProfileId, setTriageProfileId] = useState("");
   const [triageWorkspace, setTriageWorkspace] = useState("");
   const [triageProvider, setTriageProvider] = useState("");
   const [triageModel, setTriageModel] = useState("");
+  const [triageAgentId, setTriageAgentId] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const [picker, setPicker] = useState(null as "agent" | "workspace" | null);
   const [alsoFollowup, setAlsoFollowup] = useState(true);
   const [muteTarget, setMuteTarget] = useState<PublicInboxItem | null>(null);
+  const [bindingTarget, setBindingTarget] = useState<PublicInboxItem | null>(null);
+  const [bindingAgentId, setBindingAgentId] = useState("");
+  const [bindingMention, setBindingMention] = useState(true);
+  const [bindingAll, setBindingAll] = useState(false);
+  const [bindingMode, setBindingMode] = useState<"draft_only" | "agent_can_reply">("draft_only");
+  const [bindingEnabled, setBindingEnabled] = useState(true);
   const [mutedChats, setMutedChats] = useState<PublicState["mutedChats"]>([]);
   const [busy, setBusy] = useState("");
   const [showHistory, setShowHistory] = useState(false);
   const toast = useToast();
+  const settingsState = useSettings(feishuSettings);
 
   useSubscription(stateStream, {}, (next) => {
     setState(next);
@@ -334,6 +528,8 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
   const reopenRpc = useRpc(reopenFollowup);
   const muteRpc = useRpc(muteChat);
   const unmuteRpc = useRpc(unmuteChat);
+  const upsertBindingRpc = useRpc(upsertGroupBinding);
+  const removeBindingRpc = useRpc(removeGroupBinding);
 
   const agents = useAgents({ where: (agent) => agent.status !== "closed" });
   const workspaces = useWorkspaces();
@@ -378,6 +574,37 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
   };
 
   const openTriagePicker = async () => {
+    // Seed temporary choice from saved settings so the user sees what will run and can swap today's model in 1 tap.
+    const saved = settingsState.status === "ready" ? settingsState.values : null;
+    if (saved) {
+      setTriageWorkspace(saved.inboxAutoTriageWorkspaceId.trim());
+      if (saved.inboxAutoTriageTargetAgentId.trim()) {
+        setTriageMode("agent");
+        setTriageAgentId(saved.inboxAutoTriageTargetAgentId.trim());
+        setTriageProfileId("");
+        setTriageProvider("");
+        setTriageModel("");
+      } else if (saved.triageProfileId.trim()) {
+        setTriageMode("profile");
+        setTriageProfileId(saved.triageProfileId.trim());
+        setTriageAgentId("");
+        setTriageProvider("");
+        setTriageModel("");
+      } else if (saved.triageProvider.trim() || saved.triageModel.trim()) {
+        setTriageMode("model");
+        setTriageProvider(saved.triageProvider.trim());
+        setTriageModel(saved.triageModel.trim());
+        setTriageProfileId("");
+        setTriageAgentId("");
+      } else {
+        setTriageMode("none");
+        setTriageProfileId("");
+        setTriageProvider("");
+        setTriageModel("");
+        setTriageAgentId("");
+      }
+    }
+
     setTriagePicker(true);
     if (triageOptions) return;
     try {
@@ -391,21 +618,46 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
     }
   };
 
-  /** Tries the saved triage target first, then asks the user to pick one. */
-  const startTriage = async () => {
-    if (busy) return;
-    setBusy("triage");
-    try {
-      const result = await triageRpc({});
-      if (result.ok) {
-        toast.show(result.message, { variant: "success" });
-      } else {
-        void openTriagePicker();
-      }
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setBusy("");
+  const confirmAndRunTriage = () => {
+    if (triageMode === "agent" && triageAgentId) {
+      void run(
+        "triage-agent",
+        () => triageRpc({ agentId: triageAgentId }),
+        () => setTriagePicker(false),
+      );
+      return;
+    }
+    if (triageMode === "profile" && triageProfileId) {
+      void run(
+        "triage-profile",
+        () =>
+          triageRpc({
+            profileId: triageProfileId,
+            workspaceId: triageWorkspace || undefined,
+          }),
+        () => setTriagePicker(false),
+      );
+      return;
+    }
+    if (triageMode === "model" && (triageProvider || triageModel)) {
+      void run(
+        "triage-model",
+        () =>
+          triageRpc({
+            provider: triageProvider,
+            model: triageModel,
+            workspaceId: triageWorkspace || undefined,
+          }),
+        () => setTriagePicker(false),
+      );
+      return;
+    }
+    if (triageWorkspace) {
+      void run(
+        "triage-ws",
+        () => triageRpc({ workspaceId: triageWorkspace }),
+        () => setTriagePicker(false),
+      );
     }
   };
 
@@ -421,6 +673,19 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
   const followups = state.followups;
   const activeFollowups = followups.filter((item) => item.status === "active");
   const historyFollowups = followups.filter((item) => item.status !== "active");
+
+  const bindingFor = (chatId: string): PublicGroupBinding | undefined =>
+    state.groupBindings.find((binding) => binding.chatId === chatId);
+
+  const openBinding = (item: PublicInboxItem) => {
+    const existing = bindingFor(item.chatId);
+    setBindingTarget(item);
+    setBindingAgentId(existing?.targetAgentId ?? "");
+    setBindingMention(existing?.triggerOnMention ?? true);
+    setBindingAll(existing?.triggerOnAllMessages ?? false);
+    setBindingMode(existing?.replyMode ?? "draft_only");
+    setBindingEnabled(existing?.enabled ?? true);
+  };
 
   const isHandled = (item: PublicInboxItem): boolean =>
     item.status !== "new" || item.dispatchedAt !== null;
@@ -442,9 +707,21 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
     );
   };
 
+  const selectedProfile = triageOptions?.profiles.find((p) => p.id === triageProfileId);
+  const activeProviderId = triageProvider || triageOptions?.providers[0]?.provider || "";
+  const activeProviderObj = triageOptions?.providers.find((p) => p.provider === activeProviderId);
+  const canConfirmTriage =
+    (triageMode === "agent" && triageAgentId !== "") ||
+    (triageMode === "profile" && triageProfileId !== "") ||
+    (triageMode === "model" && (triageProvider !== "" || triageModel !== "")) ||
+    triageWorkspace !== "";
+
   const renderInboxItem = (item: PublicInboxItem) => {
     const checked = selected.includes(item.messageId);
     const muted = mutedChats.some((entry) => entry.chatId === item.chatId);
+    const binding = bindingFor(item.chatId);
+    const handled = isHandled(item);
+
     return (
       <View
         key={item.messageId}
@@ -453,12 +730,19 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
           borderRadius: 12,
           borderWidth: 1,
           borderColor: checked ? theme.colors.accent : theme.colors.border,
-          padding: 12,
-          gap: 8,
+          padding: 14,
+          gap: 10,
         }}
       >
         <Pressable onPress={() => toggleSelected(item.messageId)} style={{ gap: 6 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            {!handled ? (
+              <Icon
+                name={checked ? "CheckSquare" : "Square"}
+                size={15}
+                color={checked ? theme.colors.accent : theme.colors.foregroundMuted}
+              />
+            ) : null}
             <Badge
               theme={theme}
               text={
@@ -468,31 +752,54 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
               }
               tone={item.priority === "high" ? "accent" : "muted"}
             />
-            <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }} numberOfLines={1}>
-              {item.chatName || item.chatId}
+            <Text
+              style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600", flexShrink: 1 }}
+              numberOfLines={1}
+            >
+              {item.chatName || shortId(item.chatId)}
             </Text>
             {muted ? <Badge theme={theme} text="已静默" tone="warning" /> : null}
+            {binding ? (
+              <Badge
+                theme={theme}
+                text={binding.enabled ? "已绑定会话" : "绑定已停用"}
+                tone={binding.enabled ? "accent" : "muted"}
+              />
+            ) : null}
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, marginLeft: "auto" }}>
               {formatRelativeTime(item.seenAt)}
             </Text>
           </View>
+
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-            {item.senderName || item.senderId || "未知成员"}
-            {item.dispatchedAgentId ? ` · 已派给 ${item.dispatchedAgentId}` : ""}
+            {item.senderName || shortId(item.senderId) || "未知成员"}
+            {item.dispatchedAgentId ? (
+              <Text style={{ color: theme.colors.accent }}>
+                {" · 已派给 "}
+                <AgentTitle agentId={item.dispatchedAgentId} />
+              </Text>
+            ) : null}
           </Text>
+
           <Text style={{ color: theme.colors.foreground, fontSize: 14, lineHeight: 20 }}>
             {previewText(item.content, 240)}
           </Text>
         </Pressable>
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          {item.appLink ? (
-            <ExternalLink href={item.appLink} accessibilityLabel="在飞书中打开">
-              <Text style={{ color: theme.colors.accent, fontSize: 12 }}>在飞书中打开</Text>
-            </ExternalLink>
-          ) : null}
-          {isHandled(item) ? (
-            <View style={{ flexDirection: "row", gap: 6, marginLeft: "auto" }}>
+        {handled ? (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              paddingTop: 8,
+              borderTopWidth: 1,
+              borderTopColor: theme.colors.border,
+              flexWrap: "wrap",
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               {item.status !== "new" ? (
                 <Badge
                   theme={theme}
@@ -503,20 +810,30 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
               {item.dispatchedAt !== null ? (
                 <Badge theme={theme} text="已派发" tone="accent" />
               ) : null}
-              <ActionButton
-                theme={theme}
-                label="恢复待处理"
-                icon="RotateCcw"
-                disabled={busy !== ""}
-                onPress={() =>
-                  void run(`restore-${item.messageId}`, () =>
-                    markRpc({ messageId: item.messageId, status: "new" }),
-                  )
-                }
-              />
+              {item.appLink ? (
+                <ExternalLink href={item.appLink} accessibilityLabel="在飞书中打开">
+                  <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "500" }}>
+                    在飞书中打开
+                  </Text>
+                </ExternalLink>
+              ) : null}
             </View>
-          ) : (
-            <View style={{ flexDirection: "row", gap: 6, marginLeft: "auto", flexWrap: "wrap" }}>
+            <ActionButton
+              theme={theme}
+              label="恢复待处理"
+              icon="RotateCcw"
+              disabled={busy !== ""}
+              onPress={() =>
+                void run(`restore-${item.messageId}`, () =>
+                  markRpc({ messageId: item.messageId, status: "new" }),
+                )
+              }
+            />
+          </View>
+        ) : (
+          <View style={{ gap: 8 }}>
+            {/* Primary action tier */}
+            <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
               <ActionButton
                 theme={theme}
                 label="派给会话"
@@ -551,33 +868,74 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
                   )
                 }
               />
-              <ActionButton
-                theme={theme}
-                label="忽略"
-                icon="X"
-                disabled={busy !== ""}
-                onPress={() =>
-                  void run(`ignore-${item.messageId}`, () =>
-                    markRpc({ messageId: item.messageId, status: "ignored" }),
-                  )
-                }
-              />
-              <ActionButton
-                theme={theme}
-                label={muted ? "取消静默" : "静默"}
-                icon={muted ? "BellRing" : "BellOff"}
-                disabled={busy !== ""}
-                onPress={() => {
-                  if (!muted) {
-                    setMuteTarget(item);
-                    return;
-                  }
-                  void run(`unmute-${item.chatId}`, () => unmuteRpc({ chatId: item.chatId }));
-                }}
-              />
             </View>
-          )}
-        </View>
+
+            {/* Secondary management utility strip */}
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                paddingTop: 8,
+                borderTopWidth: 1,
+                borderTopColor: theme.colors.border,
+                flexWrap: "wrap",
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                {item.appLink ? (
+                  <ExternalLink href={item.appLink} accessibilityLabel="在飞书中打开">
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                      <Icon name="ExternalLink" size={12} color={theme.colors.accent} />
+                      <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "500" }}>
+                        在飞书中打开
+                      </Text>
+                    </View>
+                  </ExternalLink>
+                ) : null}
+              </View>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                {item.chatType === "group" ? (
+                  <ActionButton
+                    theme={theme}
+                    label={binding ? "调整绑定" : "群绑定"}
+                    icon="Link"
+                    tone="subtle"
+                    disabled={busy !== ""}
+                    onPress={() => openBinding(item)}
+                  />
+                ) : null}
+                <ActionButton
+                  theme={theme}
+                  label={muted ? "取消静默" : "静默"}
+                  icon={muted ? "BellRing" : "BellOff"}
+                  tone="subtle"
+                  disabled={busy !== ""}
+                  onPress={() => {
+                    if (!muted) {
+                      setMuteTarget(item);
+                      return;
+                    }
+                    void run(`unmute-${item.chatId}`, () => unmuteRpc({ chatId: item.chatId }));
+                  }}
+                />
+                <ActionButton
+                  theme={theme}
+                  label="忽略"
+                  icon="X"
+                  tone="subtle"
+                  disabled={busy !== ""}
+                  onPress={() =>
+                    void run(`ignore-${item.messageId}`, () =>
+                      markRpc({ messageId: item.messageId, status: "ignored" }),
+                    )
+                  }
+                />
+              </View>
+            </View>
+          </View>
+        )}
       </View>
     );
   };
@@ -590,12 +948,12 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
         borderRadius: 12,
         borderWidth: 1,
         borderColor: theme.colors.border,
-        padding: 12,
+        padding: 14,
         gap: 8,
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-        <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600", flexShrink: 1 }}>
           {item.label}
         </Text>
         <Badge
@@ -609,22 +967,30 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
       </View>
 
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }} numberOfLines={2}>
-        {item.chatName || item.chatId}
-        {item.threadId ? ` · 话题 ${item.threadId}` : ""}
+        {item.chatName || shortId(item.chatId)}
+        {item.threadId ? ` · 话题 ${shortId(item.threadId)}` : ""}
       </Text>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-        目标唤醒会话：{item.targetAgentId}（{sourceLabel(item.targetSource)}）
-        {"\n"}
-        建立于 {formatClock(item.createdAt)}
-        {item.lastReplyAt ? ` · 上次回复 ${formatRelativeTime(item.lastReplyAt)}` : ""}
-      </Text>
+      <View style={{ gap: 2 }}>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+          {"目标唤醒会话："}
+          <Text style={{ color: theme.colors.foreground, fontWeight: "500" }}>
+            <AgentTitle agentId={item.targetAgentId} />
+          </Text>
+          {`（${sourceLabel(item.targetSource)}）`}
+        </Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+          建立于 {formatClock(item.createdAt)}
+          {item.lastReplyAt ? ` · 上次回复 ${formatRelativeTime(item.lastReplyAt)}` : ""}
+        </Text>
+      </View>
 
-      <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+      <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap", paddingTop: 2 }}>
         {navigation ? (
           <ActionButton
             theme={theme}
             label="跳转会话"
             icon="ArrowUpRight"
+            tone="primary"
             onPress={() => navigation.openAgent({ agentId: item.targetAgentId })}
           />
         ) : null}
@@ -659,6 +1025,8 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
     </View>
   );
 
+  const horizontalPad = layout.compact ? 12 : 18;
+
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       <View
@@ -666,16 +1034,20 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
           flexDirection: "row",
           alignItems: "center",
           gap: 10,
-          paddingHorizontal: layout.compact ? 12 : 18,
-          paddingTop: 12,
-          paddingBottom: 8,
+          paddingHorizontal: horizontalPad,
+          paddingTop: 14,
+          paddingBottom: 10,
         }}
       >
         <View style={{ flex: 1 }}>
           <Text style={{ color: theme.colors.foreground, fontSize: 18, fontWeight: "700" }}>
             飞书跟进
           </Text>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{host.label}</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+            {state.connection.status === "ready" && state.connection.userName
+              ? `${host.label} · ${state.connection.userName}`
+              : host.label}
+          </Text>
         </View>
         <Badge
           theme={theme}
@@ -691,19 +1063,60 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
         />
       </View>
 
+      {state.connection.status === "error" ? (
+        <View
+          style={{
+            marginHorizontal: horizontalPad,
+            marginBottom: 10,
+            padding: 12,
+            borderRadius: 12,
+            backgroundColor: theme.colors.surface2,
+            borderWidth: 1,
+            borderColor: theme.colors.statusDanger,
+            gap: 8,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Icon name="AlertTriangle" size={16} color={theme.colors.statusDanger} />
+            <Text style={{ color: theme.colors.statusDanger, fontSize: 13, fontWeight: "700", flex: 1 }}>
+              飞书连接异常，暂无法拉取消息
+            </Text>
+          </View>
+          <Text style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 18 }}>
+            {state.connection.message || "请确认本机已安装 lark-cli 并以用户态（--as user）完成登录。"}
+          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, flex: 1 }}>
+              引导：打开 Paseo「设置 → 飞书跟进与收件箱」检查配置并测试连接
+            </Text>
+            <ActionButton
+              theme={theme}
+              label="重新检测并刷新"
+              icon="RefreshCw"
+              disabled={busy !== ""}
+              onPress={() => void run("refresh-conn", () => refreshRpc({ scope: "all" }))}
+            />
+          </View>
+        </View>
+      ) : null}
+
       {state.quietHours.enabled && state.quietHours.active ? (
         <View
           style={{
-            marginHorizontal: layout.compact ? 12 : 18,
-            marginBottom: 8,
+            marginHorizontal: horizontalPad,
+            marginBottom: 10,
             padding: 10,
             borderRadius: 10,
             backgroundColor: theme.colors.surface2,
             borderWidth: 1,
             borderColor: theme.colors.statusWarning,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
           }}
         >
-          <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>
+          <Icon name="Moon" size={14} color={theme.colors.statusWarning} />
+          <Text style={{ color: theme.colors.statusWarning, fontSize: 12, flex: 1 }}>
             免打扰时段 {state.quietHours.start} 至 {state.quietHours.end}，收件箱暂停拉取
           </Text>
         </View>
@@ -712,9 +1125,10 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
       <View
         style={{
           flexDirection: "row",
+          alignItems: "center",
           gap: 6,
-          paddingHorizontal: layout.compact ? 12 : 18,
-          paddingBottom: 8,
+          paddingHorizontal: horizontalPad,
+          paddingBottom: 10,
         }}
       >
         <Chip
@@ -740,8 +1154,9 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
             theme={theme}
             label="AI 梳理待办"
             icon="Sparkles"
+            tone="primary"
             disabled={busy !== "" || state.counts.newInbox === 0}
-            onPress={() => void startTriage()}
+            onPress={() => void openTriagePicker()}
           />
         </View>
       </View>
@@ -750,9 +1165,10 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
         <View
           style={{
             flexDirection: "row",
+            flexWrap: "wrap",
             gap: 6,
-            paddingHorizontal: layout.compact ? 12 : 18,
-            paddingBottom: 8,
+            paddingHorizontal: horizontalPad,
+            paddingBottom: 10,
           }}
         >
           <Chip theme={theme} label="全部" active={filter === "all"} onPress={() => setFilter("all")} />
@@ -774,14 +1190,17 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
             flexDirection: "row",
             alignItems: "center",
             gap: 8,
-            marginHorizontal: layout.compact ? 12 : 18,
-            marginBottom: 8,
+            flexWrap: "wrap",
+            marginHorizontal: horizontalPad,
+            marginBottom: 10,
             padding: 10,
             borderRadius: 10,
+            borderWidth: 1,
+            borderColor: theme.colors.accent,
             backgroundColor: theme.colors.surface2,
           }}
         >
-          <Text style={{ color: theme.colors.foreground, fontSize: 12, flex: 1 }}>
+          <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600", flex: 1 }}>
             已选 {selected.length} 条
           </Text>
           <ActionButton
@@ -805,55 +1224,127 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
               setPicker("workspace");
             }}
           />
-          <ActionButton theme={theme} label="清空" icon="X" onPress={() => setSelected([])} />
+          <ActionButton theme={theme} label="清空" icon="X" tone="subtle" onPress={() => setSelected([])} />
         </View>
       ) : null}
 
       <ScrollView
         style={{ flex: 1 }}
         contentContainerStyle={{
-          paddingHorizontal: layout.compact ? 12 : 18,
-          paddingBottom: 24,
+          paddingHorizontal: horizontalPad,
+          paddingBottom: 28,
           gap: SURFACE_GAP,
         }}
       >
         {tab === "inbox" ? (
           filteredInbox.length === 0 ? (
-            <View style={{ padding: 24, gap: 6 }}>
-              <Text style={{ color: theme.colors.foreground, fontSize: 14 }}>收件箱是空的</Text>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                插件会按设置的间隔读取私聊、群里 @我 的消息，也可以按设置收集群动态，全部只保存在本机。
-              </Text>
-            </View>
+            filter !== "all" ? (
+              <EmptyCard
+                theme={theme}
+                icon="Filter"
+                title="当前筛选下没有消息"
+                description="可以切换回「全部」查看待处理消息，或点击「刷新」同步最新飞书消息。"
+                actions={
+                  <>
+                    <ActionButton
+                      theme={theme}
+                      label="查看全部待处理"
+                      icon="List"
+                      tone="primary"
+                      onPress={() => setFilter("all")}
+                    />
+                    <ActionButton
+                      theme={theme}
+                      label="立即刷新"
+                      icon="RefreshCw"
+                      disabled={busy !== ""}
+                      onPress={() => void run("refresh-empty-filter", () => refreshRpc({ scope: "all" }))}
+                    />
+                  </>
+                }
+              />
+            ) : (
+              <EmptyCard
+                theme={theme}
+                icon="Inbox"
+                title={
+                  state.connection.status === "unknown"
+                    ? "收件箱准备就绪，等待首次拉取"
+                    : "收件箱暂时为空"
+                }
+                description={
+                  state.connection.status === "error"
+                    ? "飞书连接尚未连通。请先在 Paseo「设置 → 飞书跟进与收件箱」完成 lark-cli 连接测试，再点下方立即刷新。"
+                    : "插件会按设置的间隔自动读取私聊与群里 @我 的消息，全部仅保存在本机。如需调整拉取范围或测试连接，可前往 Paseo「设置 → 飞书跟进与收件箱」。"
+                }
+                actions={
+                  <>
+                    <ActionButton
+                      theme={theme}
+                      label={busy === "refresh-empty" ? "拉取中" : "立即刷新拉取"}
+                      icon="RefreshCw"
+                      tone="primary"
+                      disabled={busy !== ""}
+                      onPress={() => void run("refresh-empty", () => refreshRpc({ scope: "all" }))}
+                    />
+                    {state.counts.activeFollowups > 0 ? (
+                      <ActionButton
+                        theme={theme}
+                        label={`查看跟进中 (${state.counts.activeFollowups})`}
+                        icon="MessageSquareDot"
+                        onPress={() => setTab("followups")}
+                      />
+                    ) : null}
+                  </>
+                }
+              />
+            )
           ) : (
             filteredInbox.map(renderInboxItem)
           )
         ) : (
           <View style={{ gap: SURFACE_GAP }}>
             {activeFollowups.length === 0 ? (
-              <View style={{ padding: 24, gap: 6 }}>
-                <Text style={{ color: theme.colors.foreground, fontSize: 14 }}>没有进行中的跟进</Text>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                  在 Paseo 对话里让 Agent 建立飞书跟进后，这里会显示进度和回复数量。
-                </Text>
-              </View>
+              <EmptyCard
+                theme={theme}
+                icon="MessageSquareDot"
+                title="没有进行中的跟进"
+                description="在 Paseo 对话里让 Agent 外发飞书消息并登记跟进目标后，这里会实时追踪回复与唤醒次数。"
+                actions={
+                  <ActionButton
+                    theme={theme}
+                    label="立即刷新"
+                    icon="RefreshCw"
+                    disabled={busy !== ""}
+                    onPress={() => void run("refresh-followups", () => refreshRpc({ scope: "followup" }))}
+                  />
+                }
+              />
             ) : (
               activeFollowups.map((item) => renderFollowup(item, false))
             )}
 
             {historyFollowups.length > 0 ? (
               <View style={{ gap: 8, marginTop: 6 }}>
-                <Pressable onPress={() => setShowHistory((value) => !value)}>
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                    {showHistory ? "收起历史" : `历史记录 ${historyFollowups.length}`}
+                <Pressable
+                  onPress={() => setShowHistory((value) => !value)}
+                  style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingVertical: 4 }}
+                >
+                  <Icon
+                    name={showHistory ? "ChevronDown" : "ChevronRight"}
+                    size={14}
+                    color={theme.colors.foregroundMuted}
+                  />
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
+                    {showHistory ? "收起历史记录" : `已结束的历史跟进 (${historyFollowups.length})`}
                   </Text>
                 </Pressable>
                 {showHistory ? historyFollowups.map((item) => renderFollowup(item, true)) : null}
               </View>
             ) : null}
 
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, marginTop: 8 }}>
-              上次检查：跟进 {state.followupScanAt ? formatClock(state.followupScanAt) : "尚未"}，收件箱{" "}
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, marginTop: 6 }}>
+              上次检查：跟进 {state.followupScanAt ? formatClock(state.followupScanAt) : "尚未"} · 收件箱{" "}
               {state.inboxScanAt ? formatClock(state.inboxScanAt) : "尚未"}
             </Text>
           </View>
@@ -868,9 +1359,9 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
         }}
       >
         <Modal.Content scrollable>
-          <View style={{ gap: 10 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              静默后收件箱不再收集「{muteTarget?.chatName || muteTarget?.chatId || ""}」的新消息，已经在收件箱里的条目不受影响，正在进行的跟进也不会结束。
+          <View style={{ gap: 12 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+              静默后收件箱不再收集「{muteTarget?.chatName || shortId(muteTarget?.chatId ?? "")}」的新消息，已经在收件箱里的条目不受影响，正在进行的跟进也不会结束。
             </Text>
             <ActionButton
               theme={theme}
@@ -913,12 +1404,135 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
       </Modal>
 
       <Modal
+        title="群绑定会话"
+        open={bindingTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setBindingTarget(null);
+        }}
+      >
+        <Modal.Content scrollable>
+          <View style={{ gap: 12 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+              把「{bindingTarget?.chatName || shortId(bindingTarget?.chatId ?? "")}」和一个固定会话长期绑定。绑定后新消息照常进入收件箱，并按下面开关自动唤醒该会话。
+            </Text>
+            <ToggleLine
+              theme={theme}
+              label="启用这个绑定"
+              hint="关闭后保留配置，但不再自动唤醒。"
+              value={bindingEnabled}
+              onChange={setBindingEnabled}
+            />
+            <ToggleLine
+              theme={theme}
+              label="群里 @我 时自动唤醒"
+              value={bindingMention}
+              onChange={setBindingMention}
+            />
+            <ToggleLine
+              theme={theme}
+              label="未 @我 也进收件箱并唤醒"
+              hint="开启后会额外定向拉取这个群的最新消息。"
+              value={bindingAll}
+              onChange={setBindingAll}
+            />
+            <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
+              <ChoiceChip
+                theme={theme}
+                label="仅拟草稿"
+                active={bindingMode === "draft_only"}
+                onPress={() => setBindingMode("draft_only")}
+              />
+              <ChoiceChip
+                theme={theme}
+                label="允许直接回复"
+                active={bindingMode === "agent_can_reply"}
+                onPress={() => setBindingMode("agent_can_reply")}
+              />
+            </View>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
+              仅拟草稿：会话只写草稿等你确认。允许直接回复：会话可以评估后通过 lark-cli 回复，并汇报已发内容。
+            </Text>
+            <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+              选择目标会话
+            </Text>
+            {agents.length === 0 ? (
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                当前没有活跃会话。
+              </Text>
+            ) : null}
+            {agents.slice(0, 40).map((agentRef) => (
+              <AgentOption
+                key={agentRef.key}
+                theme={theme}
+                agentRef={agentRef}
+                selected={bindingAgentId === agentRef.id}
+                onPress={() => setBindingAgentId(agentRef.id)}
+              />
+            ))}
+            <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
+              <ActionButton
+                theme={theme}
+                label="保存绑定"
+                icon="Link"
+                tone="primary"
+                disabled={busy !== "" || bindingAgentId === "" || bindingTarget === null}
+                onPress={() => {
+                  const target = bindingTarget;
+                  if (!target || bindingAgentId === "") return;
+                  void run(
+                    `binding-${target.chatId}`,
+                    () =>
+                      upsertBindingRpc({
+                        chatId: target.chatId,
+                        chatName: target.chatName,
+                        targetAgentId: bindingAgentId,
+                        enabled: bindingEnabled,
+                        triggerOnMention: bindingMention,
+                        triggerOnAllMessages: bindingAll,
+                        replyMode: bindingMode,
+                      }),
+                    () => setBindingTarget(null),
+                  );
+                }}
+              />
+              {bindingFor(bindingTarget?.chatId ?? "") ? (
+                <ActionButton
+                  theme={theme}
+                  label="解绑"
+                  icon="Unlink"
+                  tone="danger"
+                  disabled={busy !== "" || bindingTarget === null}
+                  onPress={() => {
+                    const target = bindingTarget;
+                    if (!target) return;
+                    void run(
+                      `unbind-${target.chatId}`,
+                      () => removeBindingRpc({ chatId: target.chatId }),
+                      () => setBindingTarget(null),
+                    );
+                  }}
+                />
+              ) : null}
+              <ActionButton
+                theme={theme}
+                label="取消"
+                icon="X"
+                tone="subtle"
+                disabled={busy !== ""}
+                onPress={() => setBindingTarget(null)}
+              />
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      <Modal
         title="派给已有会话"
         open={picker === "agent"}
         onOpenChange={(open) => setPicker(open ? "agent" : null)}
       >
         <Modal.Content scrollable>
-          <View style={{ gap: 8 }}>
+          <View style={{ gap: 10 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
               {agents.length === 0
                 ? "当前没有活跃会话。"
@@ -963,7 +1577,7 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
         onOpenChange={(open) => setPicker(open ? "workspace" : null)}
       >
         <Modal.Content scrollable>
-          <View style={{ gap: 8 }}>
+          <View style={{ gap: 10 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
               {workspaces.length === 0
                 ? "还没有工作区，请先在 Paseo 里创建一个。"
@@ -1004,20 +1618,196 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
       </Modal>
 
       <Modal
-        title="选择待办梳理方式"
+        title="AI 梳理待办 · 确认与临时换模型"
         open={triagePicker}
         onOpenChange={setTriagePicker}
       >
         <Modal.Content scrollable>
           <View style={{ gap: 14 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              只影响这次把收件箱整理成待办，不影响之后把消息派给哪个会话。可以临时换一个额度更足的模型。
-            </Text>
+            {/* Current selected plan summary + 1-click confirm */}
+            <View
+              style={{
+                padding: 12,
+                borderRadius: 12,
+                borderWidth: 1,
+                borderColor: canConfirmTriage ? theme.colors.accent : theme.colors.border,
+                backgroundColor: theme.colors.surface2,
+                gap: 8,
+              }}
+            >
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>
+                本次将使用的梳理方案（仅本次生效，不覆盖全局设置）
+              </Text>
+              <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
+                {triageMode === "agent" && triageAgentId ? (
+                  <Text>
+                    {"已有会话："}
+                    <AgentTitle agentId={triageAgentId} />
+                  </Text>
+                ) : triageMode === "profile" && triageProfileId ? (
+                  `智能体模板：${selectedProfile?.name || shortId(triageProfileId)}${
+                    selectedProfile?.model ? `（${selectedProfile.provider} / ${selectedProfile.model}）` : ""
+                  }`
+                ) : triageMode === "model" && (triageProvider || triageModel) ? (
+                  `指定模型：${[triageProvider, triageModel || "默认模型"].filter(Boolean).join(" / ")}`
+                ) : triageWorkspace ? (
+                  "使用工作区默认模型新建梳理会话"
+                ) : (
+                  "尚未选择方案，请在下方点选今日模型、模板或会话"
+                )}
+              </Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <ActionButton
+                  theme={theme}
+                  label={busy.startsWith("triage") ? "正在启动梳理" : "确认并开始梳理"}
+                  icon="Sparkles"
+                  tone="primary"
+                  disabled={busy !== "" || !canConfirmTriage}
+                  onPress={confirmAndRunTriage}
+                />
+                <ActionButton
+                  theme={theme}
+                  label="取消"
+                  icon="X"
+                  tone="subtle"
+                  disabled={busy !== ""}
+                  onPress={() => setTriagePicker(false)}
+                />
+              </View>
+            </View>
 
             <View style={{ gap: 6 }}>
-              <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>工作区</Text>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                1. 临时指定模型（推荐按今天额度切换）
+              </Text>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                新建梳理会话时使用，已有会话不受影响
+                {triageOptions === null
+                  ? "正在读取可用模型..."
+                  : triageOptions.providers.length === 0
+                    ? "没有读到可用的提供方，可在设置页手动填写"
+                    : "先选提供方，再点选今天想用的模型"}
+              </Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                {triageOptions?.providers.map((provider) => (
+                  <ChoiceChip
+                    key={provider.provider}
+                    theme={theme}
+                    label={provider.label}
+                    active={activeProviderId === provider.provider}
+                    onPress={() => {
+                      setTriageMode("model");
+                      setTriageProfileId("");
+                      setTriageAgentId("");
+                      setTriageProvider(provider.provider);
+                      setTriageModel("");
+                    }}
+                  />
+                ))}
+              </View>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                {(activeProviderObj?.models ?? []).map((model) => (
+                  <ChoiceChip
+                    key={model.id}
+                    theme={theme}
+                    label={model.label}
+                    active={
+                      triageMode === "model" &&
+                      activeProviderId === (triageProvider || activeProviderId) &&
+                      triageModel === model.id
+                    }
+                    onPress={() => {
+                      setTriageMode("model");
+                      setTriageProfileId("");
+                      setTriageAgentId("");
+                      setTriageProvider(activeProviderId);
+                      setTriageModel(model.id);
+                    }}
+                  />
+                ))}
+              </View>
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                2. 或选 Paseo 智能体模板
+              </Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {triageOptions === null
+                  ? "正在读取本机模板..."
+                  : triageOptions.profiles.length === 0
+                    ? "还没有配置智能体模板，可以在 Paseo 设置里添加"
+                    : "沿用模板预设的提供方、模型与提示词"}
+              </Text>
+              {triageOptions?.profiles.map((profile) => {
+                const isSelected = triageMode === "profile" && triageProfileId === profile.id;
+                return (
+                  <Pressable
+                    key={profile.id}
+                    onPress={() => {
+                      setTriageMode("profile");
+                      setTriageProfileId(profile.id);
+                      setTriageProvider("");
+                      setTriageModel("");
+                      setTriageAgentId("");
+                    }}
+                    style={{
+                      padding: 12,
+                      borderRadius: 10,
+                      borderWidth: 1,
+                      borderColor: isSelected ? theme.colors.accent : theme.colors.border,
+                      backgroundColor: isSelected ? theme.colors.surface2 : theme.colors.surface1,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 10,
+                    }}
+                  >
+                    <View style={{ flex: 1, gap: 3 }}>
+                      <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }} numberOfLines={1}>
+                        {profile.name}
+                      </Text>
+                      <Text
+                        style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                        numberOfLines={1}
+                      >
+                        {[profile.provider, profile.model].filter(Boolean).join(" / ") || shortId(profile.id)}
+                      </Text>
+                    </View>
+                    {isSelected ? <Icon name="Check" size={16} color={theme.colors.accent} /> : null}
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                3. 或直接派给已有活跃会话
+              </Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {agents.length === 0 ? "当前没有活跃会话" : "跳过新建会话，直接让该会话梳理这批消息"}
+              </Text>
+              {agents.slice(0, 12).map((agentRef) => (
+                <AgentOption
+                  key={agentRef.key}
+                  theme={theme}
+                  agentRef={agentRef}
+                  selected={triageMode === "agent" && triageAgentId === agentRef.id}
+                  onPress={() => {
+                    setTriageMode("agent");
+                    setTriageAgentId(agentRef.id);
+                    setTriageProfileId("");
+                    setTriageProvider("");
+                    setTriageModel("");
+                  }}
+                />
+              ))}
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                新建梳理会话所在工作区
+              </Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                仅在新建梳理会话时生效，不影响已有会话
               </Text>
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
                 <ChoiceChip
@@ -1027,132 +1817,12 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
                   onPress={() => setTriageWorkspace("")}
                 />
                 {workspaces.slice(0, 20).map((workspaceRef) => (
-                  <ChoiceChip
+                  <WorkspaceChip
                     key={workspaceRef.key}
                     theme={theme}
-                    label={workspaceRef.id.slice(0, 8)}
+                    workspaceRef={workspaceRef}
                     active={triageWorkspace === workspaceRef.id}
                     onPress={() => setTriageWorkspace(workspaceRef.id)}
-                  />
-                ))}
-              </View>
-            </View>
-
-            <View style={{ gap: 6 }}>
-              <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>派给已有会话</Text>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                {agents.length === 0 ? "当前没有活跃会话" : "让某个会话立刻梳理这批消息"}
-              </Text>
-              {agents.slice(0, 12).map((agentRef) => (
-                <AgentOption
-                  key={agentRef.key}
-                  theme={theme}
-                  agentRef={agentRef}
-                  onPress={() => {
-                    void run(
-                      "triage-agent",
-                      () => triageRpc({ agentId: agentRef.id }),
-                      () => setTriagePicker(false),
-                    );
-                  }}
-                />
-              ))}
-            </View>
-
-            <View style={{ gap: 6 }}>
-              <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>Paseo 智能体模板</Text>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                {triageOptions === null
-                  ? "正在读取本机模板..."
-                  : triageOptions.profiles.length === 0
-                    ? "还没有配置智能体模板，可以在 Paseo 设置里添加"
-                    : "用模板自带的提供方、模型与提示词新建一个梳理会话"}
-              </Text>
-              {triageOptions?.profiles.map((profile) => (
-                <Pressable
-                  key={profile.id}
-                  onPress={() => {
-                    void run(
-                      "triage-profile",
-                      () =>
-                        triageRpc({
-                          profileId: profile.id,
-                          workspaceId: triageWorkspace || undefined,
-                        }),
-                      () => setTriagePicker(false),
-                    );
-                  }}
-                  style={{
-                    padding: 12,
-                    borderRadius: 10,
-                    backgroundColor: theme.colors.surface1,
-                    gap: 3,
-                  }}
-                >
-                  <Text style={{ color: theme.colors.foreground, fontSize: 14 }} numberOfLines={1}>
-                    {profile.name}
-                  </Text>
-                  <Text
-                    style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
-                    numberOfLines={1}
-                  >
-                    {[profile.provider, profile.model].filter(Boolean).join(" / ") || profile.id}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
-
-            <View style={{ gap: 6 }}>
-              <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>指定提供方与模型</Text>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                {triageOptions === null
-                  ? "正在读取可用模型..."
-                  : triageOptions.providers.length === 0
-                    ? "没有读到可用的提供方，可在设置页手动填写"
-                    : "先选提供方，再点模型，立即用它梳理一次"}
-              </Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                {triageOptions?.providers.map((provider) => (
-                  <ChoiceChip
-                    key={provider.provider}
-                    theme={theme}
-                    label={provider.label}
-                    active={
-                      (triageProvider || triageOptions.providers[0]?.provider) === provider.provider
-                    }
-                    onPress={() => {
-                      setTriageProvider(provider.provider);
-                      setTriageModel("");
-                    }}
-                  />
-                ))}
-              </View>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                {(triageOptions?.providers.find(
-                  (provider) =>
-                    provider.provider === (triageProvider || triageOptions.providers[0]?.provider),
-                )?.models ?? []).map((model) => (
-                  <ChoiceChip
-                    key={model.id}
-                    theme={theme}
-                    label={model.label}
-                    active={triageModel === model.id}
-                    onPress={() => {
-                      const provider =
-                        triageProvider || triageOptions?.providers[0]?.provider || "";
-                      setTriageProvider(provider);
-                      setTriageModel(model.id);
-                      void run(
-                        "triage-model",
-                        () =>
-                          triageRpc({
-                            provider,
-                            model: model.id,
-                            workspaceId: triageWorkspace || undefined,
-                          }),
-                        () => setTriagePicker(false),
-                      );
-                    }}
                   />
                 ))}
               </View>
