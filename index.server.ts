@@ -251,6 +251,7 @@ export default function contribute(server: PluginServerContext) {
           if (send.asIdentity === "bot") continue;
           const target = await resolveSendTarget(client, send);
           if (!target) continue;
+          log(`识别到外发飞书消息：${target.chatId}`);
           const result = await service.autoWatch({
             chatId: target.chatId,
             threadId: target.threadId,
@@ -260,7 +261,7 @@ export default function contribute(server: PluginServerContext) {
             autoFollowGroupChat: values.autoFollowGroupChat,
             settings: values,
           });
-          if (result.created) log(`外发消息后已自动建立跟进：${target.chatId}`);
+          log(`自动跟进结果：${result.created ? `已建立 ${result.id ?? ""}` : `跳过（${result.reason}）`} · ${target.chatId}`);
         }
       }
     } catch (error) {
