@@ -7,7 +7,12 @@ import type {
   InboxStatus,
   StoredState,
 } from "../shared/types.ts";
-import type { PublicState } from "../shared/contracts.ts";
+import type {
+  PublicState,
+  PublicTriageProfile,
+  PublicTriageProvider,
+  TriageOptions,
+} from "../shared/contracts.ts";
 import { createAgentInWorkspace, createAgentWaker, type AgentWaker, type PaseoApiLike } from "./agent-waker.ts";
 import { FollowupEngine } from "./followup-engine.ts";
 import { InboxEngine, buildTriagePrompt } from "./inbox-engine.ts";
@@ -58,6 +63,60 @@ export interface WatchFollowupInput {
   targetAgentId: string;
   targetWorkspaceId?: string;
   targetSource?: string;
+}
+
+export interface TriageRequest {
+  agentId?: string;
+  workspaceId?: string;
+  profileId?: string;
+  provider?: string;
+  model?: string;
+}
+
+function text(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/** Normalizes one `config.agentProfiles` entry, tolerating partial shapes. */
+export function toTriageProfile(entry: unknown): PublicTriageProfile | null {
+  if (!entry || typeof entry !== "object") return null;
+  const record = entry as Record<string, unknown>;
+  const id = text(record.id);
+  if (!id) return null;
+  return {
+    id,
+    name: text(record.name) || id,
+    provider: text(record.provider),
+    model: text(record.model),
+    modeId: text(record.modeId),
+    thinkingOptionId: text(record.thinkingOptionId),
+    systemPrompt: text(record.systemPrompt),
+    notes: text(record.notes),
+  };
+}
+
+/** Normalizes one providers snapshot entry, tolerating entries without models. */
+export function toTriageProvider(entry: unknown): PublicTriageProvider | null {
+  if (!entry || typeof entry !== "object") return null;
+  const record = entry as Record<string, unknown>;
+  if (record.enabled === false) return null;
+  const provider = text(record.provider);
+  if (!provider) return null;
+  const rawModels = Array.isArray(record.models) ? record.models : [];
+  const models = rawModels
+    .map((model) => {
+      if (!model || typeof model !== "object") return null;
+      const item = model as Record<string, unknown>;
+      const id = text(item.id);
+      if (!id) return null;
+      return {
+        id,
+        label: text(item.label) || id,
+        isDefault: item.isDefault === true,
+      };
+    })
+    .filter((model): model is { id: string; label: string; isDefault: boolean } => model !== null);
+  return { provider, label: text(record.label) || provider, models };
 }
 
 export interface ServiceDeps {
@@ -120,6 +179,10 @@ export class FeishuFollowupService {
         if (!api) throw new Error("Paseo 会话未连接");
         return createAgentInWorkspace(api, { workspaceId, prompt, title: "飞书收件箱分诊" });
       },
+      createTriageAgent: async (prompt) => {
+        const created = await this.startTriageSession(prompt, {});
+        return { agentId: created.agentId };
+      },
       log: deps.log,
       now: this.now,
     });
@@ -172,7 +235,10 @@ export class FeishuFollowupService {
     const settings = await this.settings();
     await this.prune(settings);
     const state = this.store.snapshot();
-    const newInbox = state.inboxItems.filter((item) => item.status === "new").length;
+    const newItems = state.inboxItems.filter((item) => item.status === "new");
+    const newInbox = newItems.length;
+    // Sidebar badge stays quiet for low priority group traffic.
+    const newBadgeInbox = newItems.filter((item) => item.priority !== "low").length;
     return {
       followups: state.followups.map(toPublicFollowup),
       inboxItems: state.inboxItems.map((item) => ({ ...item })),
@@ -180,6 +246,7 @@ export class FeishuFollowupService {
       counts: {
         activeFollowups: state.followups.filter((item) => item.status === "active").length,
         newInbox,
+        newBadgeInbox,
         totalInbox: state.inboxItems.length,
       },
       followupScanAt: state.cursors.followup ?? 0,
@@ -480,8 +547,117 @@ export class FeishuFollowupService {
     };
   }
 
+  /**
+   * Reads the daemon config and provider snapshot so the UI can offer profiles and
+   * models without the user copying ids around. Every failure degrades to a warning.
+   */
+  async listTriageOptions(): Promise<TriageOptions> {
+    const profiles: PublicTriageProfile[] = [];
+    const providers: PublicTriageProvider[] = [];
+    const warnings: string[] = [];
+    const api = this.getPaseo();
+    if (!api) {
+      return {
+        profiles,
+        providers,
+        warnings: ["Paseo 会话未连接，暂时读不到本机智能体模板与模型"],
+      };
+    }
+
+    try {
+      const result = await api.config.get();
+      const raw = (result?.config as { agentProfiles?: unknown } | undefined)?.agentProfiles;
+      if (Array.isArray(raw)) {
+        for (const entry of raw) {
+          const profile = toTriageProfile(entry);
+          if (profile) profiles.push(profile);
+        }
+      } else if (raw !== undefined) {
+        warnings.push("智能体模板结构无法识别，已跳过");
+      }
+    } catch (error) {
+      warnings.push("读取 Paseo 智能体模板失败");
+      this.log("读取 Paseo 智能体模板失败", error);
+    }
+
+    try {
+      const snapshot = await api.providers.snapshot();
+      const entries = Array.isArray(snapshot?.entries) ? snapshot.entries : [];
+      for (const entry of entries) {
+        const provider = toTriageProvider(entry);
+        if (provider) providers.push(provider);
+      }
+    } catch (error) {
+      warnings.push("读取 Paseo 提供方与模型失败");
+      this.log("读取 Paseo 提供方与模型失败", error);
+    }
+
+    return { profiles, providers, warnings };
+  }
+
+  private async firstWorkspaceId(api: PaseoApiLike): Promise<string> {
+    try {
+      const list = await api.workspaces.list();
+      const entries = Array.isArray(list?.entries) ? list.entries : [];
+      for (const entry of entries) {
+        const id = text((entry as { id?: unknown } | null)?.id);
+        if (id) return id;
+      }
+    } catch (error) {
+      this.log("读取 Paseo 工作区失败", error);
+    }
+    return "";
+  }
+
+  /**
+   * Starts a dedicated triage session: profile first, then an explicit provider and
+   * model. It never touches the sessions used later for handling the messages.
+   */
+  private async startTriageSession(
+    prompt: string,
+    request: TriageRequest,
+  ): Promise<{ agentId: string; provider: string; model: string; profileName: string }> {
+    const settings = await this.settings();
+    const api = this.getPaseo();
+    if (!api) throw new Error("Paseo 会话未连接");
+
+    const profileId = text(request.profileId) || settings.triageProfileId.trim();
+    let profile: PublicTriageProfile | null = null;
+    if (profileId) {
+      const options = await this.listTriageOptions();
+      profile = options.profiles.find((entry) => entry.id === profileId) ?? null;
+      if (!profile) throw new Error(`找不到智能体模板 ${profileId}，请重新选择`);
+    }
+
+    const provider = (profile?.provider || text(request.provider) || settings.triageProvider).trim();
+    const model = (profile?.model || text(request.model) || settings.triageModel).trim();
+
+    const requestedWorkspace =
+      text(request.workspaceId) || settings.inboxAutoTriageWorkspaceId.trim();
+    const workspaceId = requestedWorkspace || (await this.firstWorkspaceId(api));
+    if (!workspaceId) throw new Error("还没有可用的 Paseo 工作区，请先创建一个");
+
+    const created = await createAgentInWorkspace(api, {
+      workspaceId,
+      provider,
+      model,
+      modeId: profile?.modeId ?? "",
+      thinkingOptionId: profile?.thinkingOptionId ?? "",
+      systemPrompt: profile?.systemPrompt ?? "",
+      prompt,
+      title: profile?.name ? `飞书待办梳理（${profile.name}）` : "飞书待办梳理",
+    });
+
+    return {
+      agentId: created.agentId,
+      provider: created.provider,
+      model,
+      profileName: profile?.name ?? "",
+    };
+  }
+
   async runTriage(
-    options: { agentId?: string; workspaceId?: string } = {},
+    options: TriageRequest = {},
   ): Promise<{ ok: boolean; message: string; state: PublicState }> {
     const settings = await this.settings();
     const items = await this.inboxItems("new");
@@ -492,41 +668,56 @@ export class FeishuFollowupService {
     }
 
     const prompt = buildTriagePrompt(target);
-    const requestedAgentId = options.agentId?.trim() ?? "";
-    const requestedWorkspaceId = options.workspaceId?.trim() ?? "";
+    const requestedAgentId =
+      text(options.agentId) || settings.inboxAutoTriageTargetAgentId.trim();
 
-    if (requestedAgentId || settings.inboxAutoTriageTargetAgentId.trim()) {
-      const agentId = requestedAgentId || settings.inboxAutoTriageTargetAgentId.trim();
-      await this.waker.wake(agentId, prompt);
+    if (requestedAgentId) {
+      await this.waker.wake(requestedAgentId, prompt);
       return {
         ok: true,
-        message: `已请会话 ${agentId} 梳理 ${target.length} 条消息`,
+        message: `已请会话 ${requestedAgentId} 梳理 ${target.length} 条消息`,
         state: await this.state(),
       };
     }
 
-    if (requestedWorkspaceId || settings.inboxAutoTriageWorkspaceId.trim()) {
-      const api = this.getPaseo();
-      if (!api) {
-        return { ok: false, message: "Paseo 会话未连接", state: await this.state() };
-      }
-      const created = await createAgentInWorkspace(api, {
-        workspaceId: requestedWorkspaceId || settings.inboxAutoTriageWorkspaceId.trim(),
-        prompt,
-        title: "飞书收件箱梳理",
-      });
+    const hasTarget = Boolean(
+      text(options.profileId) ||
+        settings.triageProfileId.trim() ||
+        text(options.provider) ||
+        settings.triageProvider.trim() ||
+        text(options.model) ||
+        settings.triageModel.trim() ||
+        text(options.workspaceId) ||
+        settings.inboxAutoTriageWorkspaceId.trim(),
+    );
+    if (!hasTarget) {
       return {
-        ok: true,
-        message: `已在工作区新建会话 ${created.agentId}（${created.provider}）`,
+        ok: false,
+        message: "还没有选择待办梳理的会话、智能体模板或模型，请挑一个后再试",
         state: await this.state(),
       };
     }
 
-    return {
-      ok: false,
-      message: "还没有选择分诊会话或工作区，请挑一个后再试",
-      state: await this.state(),
-    };
+    try {
+      const created = await this.startTriageSession(prompt, options);
+      const flavor = [
+        created.provider + (created.model ? ` / ${created.model}` : ""),
+        created.profileName ? `模板 ${created.profileName}` : "",
+      ]
+        .filter(Boolean)
+        .join("，");
+      return {
+        ok: true,
+        message: `已新建梳理会话 ${created.agentId}（${flavor}）梳理 ${target.length} 条消息`,
+        state: await this.state(),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        message: error instanceof Error ? error.message : String(error),
+        state: await this.state(),
+      };
+    }
   }
 
   private async markDispatched(items: readonly InboxItem[], agentId: string): Promise<void> {

@@ -5,7 +5,8 @@
 # 功能
 
 - 定向跟进：Agent 用工具登记一个群聊、私聊或话题，有新回复时自动唤醒目标会话，支持超时提醒。
-- 被动收件箱：按间隔收集私聊与群 @我 消息，区分优先级，可标记已办、忽略、派给已有会话或新建会话。
+- 被动收件箱：按间隔收集私聊与群 @我 消息，可选收集普通群动态，区分三级优先级，可标记已办、忽略、派给已有会话或新建会话。
+- 离线回捞：关闭 Paseo 或休眠后重新打开，按设置的时间上限补回错过的消息。
 - 可控开销：没有进行中的跟进时不排定时器、不发请求；收件箱可整体关闭。
 - 免打扰：支持同一天和跨午夜的时段，可选择同时暂停跟进检查。
 - 全中文原生界面：收件箱、跟进列表、设置页都使用 React Native 原语，跟随 Paseo 主题与紧凑布局。
@@ -40,15 +41,27 @@ paseo reload
 | `inboxPollIntervalSeconds` | `180` | 收件箱检查间隔，30 到 3600 秒 |
 | `inboxIncludeP2p` | `true` | 是否收集私聊 |
 | `inboxIncludeMentions` | `true` | 是否收集群里 @我 |
+| `inboxIncludeGroupMessages` | `false` | 是否收集群里未 @我 的消息，记为低优群动态 |
+| `inboxGroupAllowlist` | `""` | 群消息白名单，群名关键词或 chat_id，逗号或换行分隔，留空表示不限制 |
 | `inboxFilterBots` | `true` | 是否过滤机器人消息 |
 | `inboxRetentionDays` | `7` | 收件箱保留天数，1 到 90 天 |
+| `catchupOnStartupEnabled` | `true` | 启动时是否回捞离线期间的消息 |
+| `catchupMaxHours` | `24` | 回捞时间上限，1 到 168 小时 |
+| `catchupIncludeP2p` | `true` | 回捞是否包含私聊 |
+| `catchupIncludeMentions` | `true` | 回捞是否包含群里 @我 |
+| `catchupIncludeGroupMessages` | `false` | 回捞是否包含群动态 |
 | `inboxAutoTriageEnabled` | `false` | 是否对新高优消息自动分诊 |
 | `inboxAutoTriageTargetAgentId` | 空 | 自动分诊投递到的已有会话；手动梳理未配置时会弹出选择器 |
 | `inboxAutoTriageWorkspaceId` | 空 | 没有指定会话时，在该工作区新建会话 |
+| `triageProfileId` | 空 | 待办梳理使用的 Paseo 智能体模板 ID，优先于提供方与模型 |
+| `triageProvider` | 空 | 待办梳理使用的提供方，未选模板时生效 |
+| `triageModel` | 空 | 待办梳理使用的模型 ID，配合提供方生效 |
 | `quietHoursEnabled` | `false` | 是否启用免打扰 |
 | `quietHoursStart` | `22:00` | 免打扰开始时间，HH:mm |
 | `quietHoursEnd` | `09:00` | 免打扰结束时间，HH:mm |
 | `quietHoursPauseFollowup` | `false` | 免打扰期间是否同时暂停跟进 |
+
+待办梳理的模板与模型只影响「把收件箱整理成待办」这一步，和之后把消息派给哪个项目会话没有关系。设置页可以从本机 Paseo 读取智能体模板与可用模型并点选，也可以手动填写 ID；留空表示由 Paseo 自动选择。
 
 所有设置都保存在 Paseo 的插件设置里，可随时在设置页修改。
 

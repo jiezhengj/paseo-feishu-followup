@@ -73,6 +73,11 @@ export function createAgentWaker(options: AgentWakerOptions): AgentWaker {
 export interface CreateAgentInput {
   workspaceId: string;
   provider?: string;
+  /** Model id inside the provider, e.g. a cheaper model for light work. */
+  model?: string;
+  modeId?: string;
+  thinkingOptionId?: string;
+  systemPrompt?: string;
   prompt: string;
   title?: string;
 }
@@ -101,8 +106,19 @@ export async function createAgentInWorkspace(
   }
   if (!provider) throw new Error("没有可用的 Paseo 提供方，请先配置一个");
 
+  const model = (input.model ?? "").trim();
+  const modeId = (input.modeId ?? "").trim();
+  const thinkingOptionId = (input.thinkingOptionId ?? "").trim();
+  const systemPrompt = (input.systemPrompt ?? "").trim();
+
   const handle = await api.workspaces.ref(workspaceId).agents.create({
-    config: { provider },
+    config: {
+      provider,
+      ...(model ? { model } : {}),
+      ...(modeId ? { modeId } : {}),
+      ...(thinkingOptionId ? { thinkingOptionId } : {}),
+      ...(systemPrompt ? { systemPrompt } : {}),
+    },
     prompt: input.prompt,
     title: input.title,
   });
@@ -116,7 +132,16 @@ export async function createAgentInWorkspace(
  */
 export async function createAgentInDirectory(
   api: PaseoApiLike,
-  input: { cwd: string; provider?: string; prompt: string; title?: string },
+  input: {
+    cwd: string;
+    provider?: string;
+    model?: string;
+    modeId?: string;
+    thinkingOptionId?: string;
+    systemPrompt?: string;
+    prompt: string;
+    title?: string;
+  },
 ): Promise<CreateAgentResult> {
   const cwd = input.cwd.trim();
   if (!cwd) throw new Error("缺少工作目录");
@@ -128,8 +153,19 @@ export async function createAgentInDirectory(
   }
   if (!provider) throw new Error("没有可用的 Paseo 提供方，请先配置一个");
 
+  const model = (input.model ?? "").trim();
+  const modeId = (input.modeId ?? "").trim();
+  const thinkingOptionId = (input.thinkingOptionId ?? "").trim();
+  const systemPrompt = (input.systemPrompt ?? "").trim();
+
   const handle = await api.agents.create({
-    config: { provider },
+    config: {
+      provider,
+      ...(model ? { model } : {}),
+      ...(modeId ? { modeId } : {}),
+      ...(thinkingOptionId ? { thinkingOptionId } : {}),
+      ...(systemPrompt ? { systemPrompt } : {}),
+    },
     cwd,
     prompt: input.prompt,
     title: input.title,

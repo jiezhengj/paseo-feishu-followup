@@ -23,6 +23,11 @@ export interface RawLarkMessage {
   threadId: string;
   deleted: boolean;
   appLink: string;
+  /**
+   * Set by the inbox engine: `true` for a group message returned by an at-me
+   * search, `false` for plain group traffic. Absent means "not classified yet".
+   */
+  mentionedMe?: boolean;
 }
 
 export type FollowupStatus = "active" | "timed_out" | "closed";
@@ -50,7 +55,7 @@ export interface FeishuFollowup {
   closedAt: number | null;
 }
 
-export type InboxPriority = "high" | "medium";
+export type InboxPriority = "high" | "medium" | "low";
 export type InboxStatus = "new" | "done" | "ignored";
 
 export interface InboxItem {

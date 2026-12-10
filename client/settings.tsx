@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { useRpc, useSettings } from "@getpaseo/plugin/client";
 import {
@@ -7,11 +7,13 @@ import {
   SettingsInput,
   SettingsRow,
   SettingsSection,
+  SettingsSelect,
   SettingsSwitch,
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import type { SettingsInputHandle } from "@getpaseo/plugin/client/ui";
-import { testConnection } from "../shared/contracts.ts";
+import { listTriageOptions, testConnection } from "../shared/contracts.ts";
+import type { TriageOptions } from "../shared/contracts.ts";
 import {
   DEFAULT_SETTINGS,
   LIMITS,
@@ -57,10 +59,50 @@ function Form({
     followupTimeoutHours: useRef<SettingsInputHandle | null>(null),
     inboxPollIntervalSeconds: useRef<SettingsInputHandle | null>(null),
     inboxRetentionDays: useRef<SettingsInputHandle | null>(null),
+    inboxGroupAllowlist: useRef<SettingsInputHandle | null>(null),
+    catchupMaxHours: useRef<SettingsInputHandle | null>(null),
     inboxAutoTriageTargetAgentId: useRef<SettingsInputHandle | null>(null),
     inboxAutoTriageWorkspaceId: useRef<SettingsInputHandle | null>(null),
     quietHoursStart: useRef<SettingsInputHandle | null>(null),
     quietHoursEnd: useRef<SettingsInputHandle | null>(null),
+    triageProfileId: useRef<SettingsInputHandle | null>(null),
+    triageProvider: useRef<SettingsInputHandle | null>(null),
+    triageModel: useRef<SettingsInputHandle | null>(null),
+  };
+
+  const [triage, setTriage] = useState({
+    profileId: values.triageProfileId,
+    provider: values.triageProvider,
+    model: values.triageModel,
+  });
+  const [triageOptions, setTriageOptions] = useState<TriageOptions | null>(null);
+  const optionsRpc = useRpc(listTriageOptions);
+
+  useEffect(() => {
+    let alive = true;
+    void optionsRpc({})
+      .then((next) => {
+        if (alive) setTriageOptions(next);
+      })
+      .catch(() => {
+        if (alive) {
+          setTriageOptions({
+            profiles: [],
+            providers: [],
+            warnings: ["读取本机智能体模板与模型失败，可以手动填写 id"],
+          });
+        }
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const pickTriage = (patch: { profileId?: string; provider?: string; model?: string }) => {
+    setTriage((current) => ({ ...current, ...patch }));
+    if (patch.profileId !== undefined) refs.triageProfileId.current?.replaceText(patch.profileId);
+    if (patch.provider !== undefined) refs.triageProvider.current?.replaceText(patch.provider);
+    if (patch.model !== undefined) refs.triageModel.current?.replaceText(patch.model);
   };
 
   const textOf = (handle: SettingsInputHandle | null, fallback: string): string => {
@@ -109,6 +151,8 @@ function Form({
       ),
       inboxIncludeP2p: flags.inboxIncludeP2p,
       inboxIncludeMentions: flags.inboxIncludeMentions,
+      inboxIncludeGroupMessages: flags.inboxIncludeGroupMessages,
+      inboxGroupAllowlist: textOf(refs.inboxGroupAllowlist.current, values.inboxGroupAllowlist),
       inboxFilterBots: flags.inboxFilterBots,
       inboxRetentionDays: parseNumber(
         textOf(refs.inboxRetentionDays.current, String(values.inboxRetentionDays)),
@@ -125,10 +169,23 @@ function Form({
         refs.inboxAutoTriageWorkspaceId.current,
         values.inboxAutoTriageWorkspaceId,
       ),
+      catchupOnStartupEnabled: flags.catchupOnStartupEnabled,
+      catchupMaxHours: parseNumber(
+        textOf(refs.catchupMaxHours.current, String(values.catchupMaxHours)),
+        values.catchupMaxHours,
+        LIMITS.catchupMaxHours.min,
+        LIMITS.catchupMaxHours.max,
+      ),
+      catchupIncludeP2p: flags.catchupIncludeP2p,
+      catchupIncludeMentions: flags.catchupIncludeMentions,
+      catchupIncludeGroupMessages: flags.catchupIncludeGroupMessages,
       quietHoursEnabled: flags.quietHoursEnabled,
       quietHoursStart: start,
       quietHoursEnd: end,
       quietHoursPauseFollowup: flags.quietHoursPauseFollowup,
+      triageProfileId: textOf(refs.triageProfileId.current, triage.profileId),
+      triageProvider: textOf(refs.triageProvider.current, triage.provider),
+      triageModel: textOf(refs.triageModel.current, triage.model),
     };
 
     const saved = await onSave(next);
@@ -273,6 +330,22 @@ function Form({
             }
           />
           <SettingsSwitch
+            label="包含群里未 @我 的消息"
+            hint="低优先级：只进入收件箱，不计入侧边栏红点，也不会触发自动分诊"
+            value={flags.inboxIncludeGroupMessages}
+            onValueChange={(value) =>
+              setFlags((current) => ({ ...current, inboxIncludeGroupMessages: value }))
+            }
+          />
+          <SettingsInput
+            ref={refs.inboxGroupAllowlist}
+            label="群消息白名单"
+            hint="逗号或换行分隔的群名关键词或 chat_id；留空表示不限制"
+            initialValue={values.inboxGroupAllowlist}
+            onChangeText={noop}
+            placeholder="留空收集全部群"
+          />
+          <SettingsSwitch
             label="过滤机器人消息"
             hint="忽略由机器人或应用发送的消息"
             value={flags.inboxFilterBots}
@@ -289,8 +362,53 @@ function Form({
       </SettingsSection>
 
       <SettingsSection
-        title="自动分诊"
-        info="开启后，新到的高优消息会自动交给指定会话或工作区梳理一次；关闭时完全不消耗模型额度。"
+        title="离线回捞"
+        info="关闭 Paseo 或电脑休眠后重新打开时，按这里的设置补拉这段时间的飞书消息。只在上次轮询停下的时间明显早于现在时才触发。"
+      >
+        <SettingsCard>
+          <SettingsSwitch
+            label="启动时离线回捞"
+            hint="关闭后重新打开时跳过补拉，直接从现在开始，不补历史消息"
+            value={flags.catchupOnStartupEnabled}
+            onValueChange={(value) =>
+              setFlags((current) => ({ ...current, catchupOnStartupEnabled: value }))
+            }
+          />
+          <SettingsInput
+            ref={refs.catchupMaxHours}
+            label="最长回捞时长（小时）"
+            hint={`${LIMITS.catchupMaxHours.min} 到 ${LIMITS.catchupMaxHours.max} 小时，默认 ${DEFAULT_SETTINGS.catchupMaxHours}`}
+            initialValue={String(values.catchupMaxHours)}
+            onChangeText={noop}
+          />
+          <SettingsSwitch
+            label="回捞私聊"
+            value={flags.catchupIncludeP2p}
+            onValueChange={(value) =>
+              setFlags((current) => ({ ...current, catchupIncludeP2p: value }))
+            }
+          />
+          <SettingsSwitch
+            label="回捞群里 @我"
+            value={flags.catchupIncludeMentions}
+            onValueChange={(value) =>
+              setFlags((current) => ({ ...current, catchupIncludeMentions: value }))
+            }
+          />
+          <SettingsSwitch
+            label="回捞群里未 @我 的消息"
+            hint="低优先级，只在收件箱展示，不计入侧边栏红点"
+            value={flags.catchupIncludeGroupMessages}
+            onValueChange={(value) =>
+              setFlags((current) => ({ ...current, catchupIncludeGroupMessages: value }))
+            }
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection
+        title="自动分诊 / 待办梳理"
+        info="这里的模型与智能体模板只用于把被动收件箱消息整理成待办记录（可选便宜或额度足的模型/智能体），与后续派给哪个项目会话继续处理无关。"
       >
         <SettingsCard>
           <SettingsSwitch
@@ -315,6 +433,95 @@ function Form({
             initialValue={values.inboxAutoTriageWorkspaceId}
             onChangeText={noop}
             placeholder="留空则不新建会话"
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection
+        title="待办梳理使用的模型"
+        info="从本机 Paseo 的智能体模板与模型里直接选，不需要手抄 id。不选时沿用 Paseo 的默认模型。"
+      >
+        <SettingsCard>
+          <SettingsSelect
+            label="智能体模板"
+            hint="选择后自动带出它的提供方、模型与模式"
+            value={triage.profileId}
+            options={[
+              { label: "不指定模板", value: "" },
+              ...(triageOptions?.profiles ?? []).map((profile) => ({
+                label: `${profile.name}（${profile.provider}${profile.model ? ` / ${profile.model}` : ""}）`,
+                value: profile.id,
+              })),
+            ]}
+            onValueChange={(value) => pickTriage({ profileId: value })}
+          />
+          <SettingsSelect
+            label="提供方"
+            hint={triageOptions === null ? "正在读取本机提供方" : "不指定模板时使用这个提供方"}
+            value={triage.provider}
+            options={[
+              { label: "不指定提供方", value: "" },
+              ...(triageOptions?.providers ?? []).map((provider) => ({
+                label: provider.label || provider.provider,
+                value: provider.provider,
+              })),
+            ]}
+            onValueChange={(value) => pickTriage({ provider: value, model: "" })}
+          />
+          <SettingsSelect
+            label="模型"
+            hint={
+              triage.provider
+                ? "选一个更便宜或额度更足的模型"
+                : "先选择提供方，再挑模型"
+            }
+            value={triage.model}
+            options={[
+              { label: triage.provider ? "默认模型" : "尚未选择提供方", value: "" },
+              ...((triageOptions?.providers ?? []).find(
+                (provider) => provider.provider === triage.provider,
+              )?.models ?? []).map((model) => ({
+                label: model.label || model.id,
+                value: model.id,
+              })),
+            ]}
+            onValueChange={(value) => pickTriage({ model: value })}
+          />
+          {triageOptions?.warnings.length ? (
+            <SettingsRow label="读取提示" hint={triageOptions.warnings.join("；")} />
+          ) : null}
+          <SettingsInput
+            ref={refs.triageProfileId}
+            label="智能体模板 id"
+            hint="手动填写时可覆盖上面的选择"
+            initialValue={values.triageProfileId}
+            onChangeText={(value) => setTriage((current) => ({ ...current, profileId: value }))}
+            placeholder="留空使用默认"
+          />
+          <SettingsInput
+            ref={refs.triageProvider}
+            label="提供方 id"
+            hint="手动填写时可覆盖上面的选择"
+            initialValue={values.triageProvider}
+            onChangeText={(value) => setTriage((current) => ({ ...current, provider: value }))}
+            placeholder="例如某个提供方 id，留空使用默认"
+          />
+          <SettingsInput
+            ref={refs.triageModel}
+            label="模型 id"
+            hint="手动填写时可覆盖上面的选择"
+            initialValue={values.triageModel}
+            onChangeText={(value) => setTriage((current) => ({ ...current, model: value }))}
+            placeholder="留空使用该提供方的默认模型"
+          />
+          <SettingsAction
+            label="清空待办梳理选择"
+            hint="恢复为 Paseo 的默认模型，不影响已派发的消息"
+            actionLabel="清空"
+            onPress={() => {
+              pickTriage({ profileId: "", provider: "", model: "" });
+              toast.show("已清空待办梳理的模型选择", { variant: "success" });
+            }}
           />
         </SettingsCard>
       </SettingsSection>

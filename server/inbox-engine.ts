@@ -10,8 +10,41 @@ export function isBotMessage(message: RawLarkMessage): boolean {
   return kind.includes("bot") || kind.includes("app");
 }
 
-export function inboxPriorityFor(message: RawLarkMessage): InboxItem["priority"] {
-  return message.chatType === "p2p" ? "high" : "medium";
+export type InboxPriority = InboxItem["priority"];
+
+const PRIORITY_RANK: Record<InboxPriority, number> = { high: 3, medium: 2, low: 1 };
+
+/** `true` unless the engine explicitly classified this as plain group traffic. */
+export function isMentionMessage(message: RawLarkMessage): boolean {
+  return message.mentionedMe !== false;
+}
+
+/** Three tiers: direct messages, group mentions, then unmentioned group traffic. */
+export function inboxPriorityFor(message: RawLarkMessage): InboxPriority {
+  if (message.chatType === "p2p") return "high";
+  if (message.chatType === "group" && !isMentionMessage(message)) return "low";
+  return "medium";
+}
+
+/** Splits a comma or newline separated allowlist into tokens, dropping empties. */
+export function parseGroupAllowlist(value: string): string[] {
+  return value
+    .split(/[,，\n\r]+/)
+    .map((token) => token.trim())
+    .filter((token) => token !== "");
+}
+
+/** An empty allowlist keeps every group; otherwise chat id or chat name must match. */
+export function matchesGroupAllowlist(
+  message: RawLarkMessage,
+  tokens: readonly string[],
+): boolean {
+  if (tokens.length === 0) return true;
+  const chatName = message.chatName.toLowerCase();
+  return tokens.some((token) => {
+    if (message.chatId !== "" && message.chatId === token) return true;
+    return chatName !== "" && chatName.includes(token.toLowerCase());
+  });
 }
 
 export function toInboxItem(message: RawLarkMessage, now: number): InboxItem {
@@ -29,7 +62,7 @@ export function toInboxItem(message: RawLarkMessage, now: number): InboxItem {
     seenAt: now,
     priority: inboxPriorityFor(message),
     status: "new",
-    isMention: message.chatType !== "p2p",
+    isMention: message.chatType === "group" && isMentionMessage(message),
     dispatchedAt: null,
     dispatchedAgentId: "",
     triagedAt: null,
@@ -40,6 +73,10 @@ export interface InboxCandidateOptions {
   myOpenId: string;
   includeP2p: boolean;
   includeMentions: boolean;
+  /** Plain group traffic that does not mention me. */
+  includeGroupMessages?: boolean;
+  /** Empty means no restriction; tokens match chat id exactly or chat name loosely. */
+  groupAllowlist?: readonly string[];
   filterBots: boolean;
   /** Message ids already shown in the inbox. */
   knownIds: ReadonlySet<string>;
@@ -55,24 +92,102 @@ export function selectInboxCandidates(
 ): RawLarkMessage[] {
   const myOpenId = options.myOpenId.trim();
   const seen = new Set<string>();
-  const result: RawLarkMessage[] = [];
+  const chosen = new Map<string, RawLarkMessage>();
+  const order: string[] = [];
 
   for (const message of messages) {
     if (message.messageId === "" || message.deleted) continue;
-    if (seen.has(message.messageId)) continue;
+    if (seen.has(message.messageId)) {
+      // The same message can arrive from both the mention and the plain group
+      // search. Keep the higher tier instead of downgrading or duplicating it.
+      const current = chosen.get(message.messageId);
+      if (
+        current &&
+        PRIORITY_RANK[inboxPriorityFor(message)] > PRIORITY_RANK[inboxPriorityFor(current)]
+      ) {
+        chosen.set(message.messageId, message);
+      }
+      continue;
+    }
     seen.add(message.messageId);
     if (options.knownIds.has(message.messageId)) continue;
     if (options.consumedByFollowups.has(message.messageId)) continue;
     if (options.extraIds?.has(message.messageId)) continue;
     if (myOpenId !== "" && message.senderId === myOpenId) continue;
     if (options.filterBots && isBotMessage(message)) continue;
-    const p2p = message.chatType === "p2p";
-    if (p2p && !options.includeP2p) continue;
-    if (!p2p && !options.includeMentions) continue;
-    result.push(message);
+
+    if (message.chatType === "p2p") {
+      if (!options.includeP2p) continue;
+    } else if (isMentionMessage(message)) {
+      if (!options.includeMentions) continue;
+    } else {
+      if (!options.includeGroupMessages) continue;
+      if (!matchesGroupAllowlist(message, options.groupAllowlist ?? [])) continue;
+    }
+
+    chosen.set(message.messageId, message);
+    order.push(message.messageId);
   }
 
-  return result;
+  return order.map((id) => chosen.get(id)).filter((message): message is RawLarkMessage => !!message);
+}
+
+export interface InboxPollPlan {
+  mode: "normal" | "catchup" | "skip";
+  includeP2p: boolean;
+  includeMentions: boolean;
+  includeGroupMessages: boolean;
+  /** Catch-up only: earliest message time to fetch. */
+  since: number;
+  /** Skip only: cursor value to persist so the gap is not replayed next time. */
+  advanceCursorTo: number;
+}
+
+/**
+ * Decides whether a poll is a normal tick, a startup catch-up after the daemon
+ * was closed, or a skip because the user turned catch-up off.
+ */
+export function resolveInboxPollPlan(input: {
+  now: number;
+  lastPollAt: number;
+  settings: FeishuSettingsValues;
+  isStartup: boolean;
+}): InboxPollPlan {
+  const { now, lastPollAt, settings, isStartup } = input;
+  const gap = now - lastPollAt;
+  const threshold = Math.max(settings.inboxPollIntervalSeconds * 2, 300) * 1000;
+  const offline = isStartup && lastPollAt > 0 && gap > threshold;
+
+  if (offline && !settings.catchupOnStartupEnabled) {
+    return {
+      mode: "skip",
+      includeP2p: false,
+      includeMentions: false,
+      includeGroupMessages: false,
+      since: now,
+      advanceCursorTo: now,
+    };
+  }
+
+  if (offline) {
+    return {
+      mode: "catchup",
+      includeP2p: settings.catchupIncludeP2p,
+      includeMentions: settings.catchupIncludeMentions,
+      includeGroupMessages: settings.catchupIncludeGroupMessages,
+      since: Math.max(lastPollAt - 60_000, now - settings.catchupMaxHours * 3_600_000),
+      advanceCursorTo: 0,
+    };
+  }
+
+  return {
+    mode: "normal",
+    includeP2p: settings.inboxIncludeP2p,
+    includeMentions: settings.inboxIncludeMentions,
+    includeGroupMessages: settings.inboxIncludeGroupMessages,
+    since: 0,
+    advanceCursorTo: 0,
+  };
 }
 
 export function buildTriagePrompt(items: readonly InboxItem[]): string {
@@ -95,6 +210,8 @@ export interface InboxEngineDeps {
   getClient: (settings: FeishuSettingsValues) => LarkClient;
   wake: (agentId: string, text: string) => Promise<unknown>;
   createAgent: (workspaceId: string, prompt: string) => Promise<{ agentId: string }>;
+  /** Preferred triage path: picks profile or model from settings. */
+  createTriageAgent?: (prompt: string) => Promise<{ agentId: string }>;
   log: (message: string, error?: unknown) => void;
   now?: () => number;
   /** Search window used on the very first run. */
@@ -111,6 +228,8 @@ export class InboxEngine {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private polling = false;
   private stopped = false;
+  /** True until the first poll of this process has run, which enables catch-up. */
+  private startupPending = true;
 
   private readonly deps: InboxEngineDeps;
 
@@ -205,13 +324,32 @@ export class InboxEngine {
         }
       }
 
+      const lastPollAt = state.cursors.inbox;
+      const plan = resolveInboxPollPlan({
+        now,
+        lastPollAt,
+        settings,
+        isStartup: this.startupPending,
+      });
+      this.startupPending = false;
+
+      if (plan.mode === "skip") {
+        await this.deps.store.update((draft) => {
+          draft.cursors.inbox = plan.advanceCursorTo;
+        });
+        return;
+      }
+
       const overlap = this.deps.overlapMs ?? 10 * 60 * 1000;
       const initial = this.deps.initialLookbackMs ?? 2 * 60 * 60 * 1000;
-      const cursor = state.cursors.inbox > 0 ? state.cursors.inbox : now - initial;
-      const since = Math.max(cursor - overlap, now - 7 * 24 * 60 * 60 * 1000);
+      const cursor = lastPollAt > 0 ? lastPollAt : now - initial;
+      const since =
+        plan.mode === "catchup"
+          ? plan.since
+          : Math.max(cursor - overlap, now - 7 * 24 * 60 * 60 * 1000);
 
       const found: RawLarkMessage[] = [];
-      if (settings.inboxIncludeP2p) {
+      if (plan.includeP2p) {
         const input: SearchMessagesInput = {
           chatType: "p2p",
           startTime: since,
@@ -220,7 +358,7 @@ export class InboxEngine {
         };
         found.push(...(await this.search(client, input)));
       }
-      if (settings.inboxIncludeMentions) {
+      if (plan.includeMentions) {
         const input: SearchMessagesInput = {
           chatType: "group",
           isAtMe: true,
@@ -228,7 +366,18 @@ export class InboxEngine {
           endTime: now,
           pageSize: 50,
         };
-        found.push(...(await this.search(client, input)));
+        const mentions = await this.search(client, input);
+        found.push(...mentions.map((message) => ({ ...message, mentionedMe: true })));
+      }
+      if (plan.includeGroupMessages) {
+        const input: SearchMessagesInput = {
+          chatType: "group",
+          startTime: since,
+          endTime: now,
+          pageSize: 50,
+        };
+        const groupMessages = await this.search(client, input);
+        found.push(...groupMessages.map((message) => ({ ...message, mentionedMe: false })));
       }
 
       const knownIds = new Set(state.inboxItems.map((item) => item.messageId));
@@ -240,8 +389,10 @@ export class InboxEngine {
 
       const candidates = selectInboxCandidates(found, {
         myOpenId,
-        includeP2p: settings.inboxIncludeP2p,
-        includeMentions: settings.inboxIncludeMentions,
+        includeP2p: plan.includeP2p,
+        includeMentions: plan.includeMentions,
+        includeGroupMessages: plan.includeGroupMessages,
+        groupAllowlist: parseGroupAllowlist(settings.inboxGroupAllowlist),
         filterBots: settings.inboxFilterBots,
         knownIds,
         consumedByFollowups: consumed,
@@ -287,9 +438,18 @@ export class InboxEngine {
     const prompt = buildTriagePrompt(urgent);
     let agentId = "";
     try {
+      const hasTriageModel = Boolean(
+        settings.triageProfileId.trim() ||
+          settings.triageProvider.trim() ||
+          settings.triageModel.trim() ||
+          settings.inboxAutoTriageWorkspaceId.trim(),
+      );
       if (settings.inboxAutoTriageTargetAgentId.trim()) {
         await this.deps.wake(settings.inboxAutoTriageTargetAgentId.trim(), prompt);
         agentId = settings.inboxAutoTriageTargetAgentId.trim();
+      } else if (this.deps.createTriageAgent && hasTriageModel) {
+        const created = await this.deps.createTriageAgent(prompt);
+        agentId = created.agentId;
       } else if (settings.inboxAutoTriageWorkspaceId.trim()) {
         const created = await this.deps.createAgent(
           settings.inboxAutoTriageWorkspaceId.trim(),

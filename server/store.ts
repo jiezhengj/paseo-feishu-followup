@@ -17,7 +17,7 @@ const SEEN_MESSAGE_LIMIT = 3000;
 
 const FOLLOWUP_STATUSES: readonly FollowupStatus[] = ["active", "timed_out", "closed"];
 const INBOX_STATUSES: readonly InboxStatus[] = ["new", "done", "ignored"];
-const PRIORITIES: readonly InboxPriority[] = ["high", "medium"];
+const PRIORITIES: readonly InboxPriority[] = ["high", "medium", "low"];
 const CHAT_KINDS: readonly ChatKind[] = ["p2p", "group", "unknown"];
 
 export function resolveStateFile(env: NodeJS.ProcessEnv = process.env): string {

@@ -24,11 +24,24 @@ export const feishuSettingsSchema = z.object({
   inboxPollIntervalSeconds: z.number().int().min(30).max(3600).default(180),
   inboxIncludeP2p: z.boolean().default(true),
   inboxIncludeMentions: z.boolean().default(true),
+  inboxIncludeGroupMessages: z.boolean().default(false),
+  inboxGroupAllowlist: z.string().default(""),
   inboxFilterBots: z.boolean().default(true),
   inboxRetentionDays: z.number().int().min(1).max(90).default(7),
   inboxAutoTriageEnabled: z.boolean().default(false),
   inboxAutoTriageTargetAgentId: z.string().default(""),
   inboxAutoTriageWorkspaceId: z.string().default(""),
+  // 仅影响待办梳理本身，与派发消息的会话无关
+  triageProfileId: z.string().default(""),
+  triageProvider: z.string().default(""),
+  triageModel: z.string().default(""),
+
+  // 启动时的离线回捞
+  catchupOnStartupEnabled: z.boolean().default(true),
+  catchupMaxHours: z.number().int().min(1).max(168).default(24),
+  catchupIncludeP2p: z.boolean().default(true),
+  catchupIncludeMentions: z.boolean().default(true),
+  catchupIncludeGroupMessages: z.boolean().default(false),
 
   // 免打扰
   quietHoursEnabled: z.boolean().default(false),
@@ -53,6 +66,7 @@ export const LIMITS = {
   followupTimeoutHours: { min: 1, max: 720 },
   inboxPollIntervalSeconds: { min: 30, max: 3600 },
   inboxRetentionDays: { min: 1, max: 90 },
+  catchupMaxHours: { min: 1, max: 168 },
 } as const;
 
 export function clampInteger(value: number, min: number, max: number, fallback: number): number {

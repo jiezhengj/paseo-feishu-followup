@@ -56,7 +56,7 @@ interface StoredState {
 | `status` | `active` / `timed_out` / `closed` |
 | `timeoutNotifiedAt` | 非空表示已经提醒过，不再重复 |
 
-`InboxItem` 用 `messageId` 作为主键，`priority` 只有 `high`（私聊）和 `medium`（群 @我），`status` 为 `new` / `done` / `ignored`。`triagedAt` 与 `dispatchedAgentId` 记录自动或手动派发的结果。
+`InboxItem` 用 `messageId` 作为主键，`priority` 分三级：`high`（私聊）、`medium`（群里 @我）、`low`（群里未 @我）。`status` 为 `new` / `done` / `ignored`。`isMention` 只在群里命中 @ 时为真，普通群消息称为群动态。`triagedAt` 与 `dispatchedAgentId` 记录自动或手动派发的结果。
 
 # lark-cli 契约
 
@@ -106,12 +106,15 @@ interface StoredState {
 `pollOnce()` 的顺序：
 
 1. 收件箱关闭或在免打扰时段内直接返回。
-2. 计算窗口：游标存在则从 `cursor - 10 分钟` 开始，否则从 `now - 2 小时` 开始，且不早于 `now - 7 天`。
-3. 按开关分别搜索 `chatType: "p2p"` 和 `chatType: "group", isAtMe: true`，单次 50 条。
-4. 过滤：自己的消息、已在本地的消息 id、被活跃跟进消费过的 id（`baselineMessageIds ∪ seenMessageIds`）、机器人消息（可关闭）。
-5. 同一次搜索结果内按 id 去重，再转换成 `InboxItem`，写入状态并推进游标。
-6. 自动分诊开启且配置了目标时，只把本轮新增条目拼成一段提示词，唤醒指定会话；没有会话则在指定工作区新建。成功后给这些条目打 `triagedAt`。
-7. 手动梳理接口接受可选的 `agentId` 或 `workspaceId` 覆盖设置里的目标，UI 在未配置时用它完成当场选择；测试连接接口同样接受可选的 `larkCliPath` 与 `larkProfile`，便于保存前验证。
+2. 先算轮询计划 `resolveInboxPollPlan({ now, lastPollAt, settings, isStartup })`，得到模式、三类消息的开关注、起点与需要推进的游标。启动时缺口超过 `max(间隔 × 2, 300 秒)` 才算离线回捞；回捞关闭则返回 `skip`，只把游标推到 `now`，不发任何请求；回捞开启则起点取 `max(lastPollAt - 60 秒, now - catchupMaxHours × 3600 秒)`，三类开关改用 `catchup*` 字段。
+3. 正常在线轮询的窗口：游标存在则从 `cursor - 10 分钟` 开始，否则从 `now - 2 小时` 开始，且不早于 `now - 7 天`。
+4. 按开关分别搜索 `chatType: "p2p"`、`chatType: "group", isAtMe: true`，以及需要时的 `chatType: "group"`（不带 `isAtMe`）取普通群动态，单次 50 条。@我 的结果标记 `mentionedMe: true`，普通群结果标记 `mentionedMe: false`。
+5. 过滤：自己的消息、已在本地的消息 id、被活跃跟进消费过的 id（`baselineMessageIds ∪ seenMessageIds`）、机器人消息（可关闭）。普通群消息还要过白名单：`inboxGroupAllowlist` 解析成 token 列表后，只保留 `chatId` 完全匹配或 `chatName`（忽略大小写）包含任一 token 的条目，列表为空表示不限制。
+6. 同一轮内按 id 去重，并且优先保留更高优先级：同一条消息既出现在 @我 又出现在普通群结果里时，保留 `medium` 的那份，绝不降级成 `low`，也不产生两条。
+7. 自动分诊开启且配置了目标时，只把本轮新增的高优条目拼成一段提示词，唤醒指定会话；没有会话则按待办梳理设置新建。`low` 条目永远不触发自动分诊。成功后给这些条目打 `triagedAt`。
+8. 收件箱页的分组计数与侧边栏红点分开：`counts.newInbox` 是全部待处理数，`counts.newBadgeInbox` 只统计 `high` 与 `medium`，侧边栏使用后者，避免普通群动态把红点变成噪音。
+9. 手动梳理接口接受可选的 `agentId`、`workspaceId`、`profileId`、`provider`、`model`，逐项覆盖设置里的目标，UI 在未配置时用它完成当场选择；测试连接接口同样接受可选的 `larkCliPath` 与 `larkProfile`，便于保存前验证。
+10. 待办梳理与消息派发是两条独立路径：`run-ai-triage` 只决定由谁整理这批消息，`dispatch-inbox-to-agent` 与 `dispatch-inbox-to-new-agent` 仍然只使用调用方传入的会话或工作区。移植时不要复用同一个可变的「当前目标」变量。
 
 两个引擎都允许 `pollOnce()` 被手动调用，界面上的「刷新」和测试都依赖这一点。定时器用 `setTimeout` 递归调度，并调用 `.unref()`，避免阻塞进程退出。
 
@@ -121,9 +124,15 @@ interface StoredState {
 
 ```ts
 createAgentWaker({ getPaseo, log })          // (agentId, text) => Promise<unknown>
-createAgentInWorkspace(api, { workspaceId, provider?, prompt, title? })
-createAgentInDirectory(api, { cwd, provider?, prompt, title? })
+createAgentInWorkspace(api, {
+  workspaceId, provider?, model?, modeId?, thinkingOptionId?, systemPrompt?, prompt, title?,
+})
+createAgentInDirectory(api, {
+  cwd, provider?, model?, modeId?, thinkingOptionId?, systemPrompt?, prompt, title?,
+})
 ```
+
+可选的 `model`、`modeId`、`thinkingOptionId`、`systemPrompt` 会按需透传给 `agents.create` 的 `config`，字段分别对应 `AgentSessionConfig` 同名键。没有传的字段不会写进 `config`，避免覆盖 provider 的默认值。
 
 优先走 SDK：`api.agents.ref(agentId).send(text, { activeTurnBehavior: "queue" })`。目标会话正忙时排队而不是打断。失败再退回 CLI：
 
@@ -140,6 +149,8 @@ paseo send <agentId> --prompt <text> --behavior queue --no-wait --json
 3. Agent 标签 `paseo.parent-agent-id`。
 4. 上下文里的 `parentAgentId`。
 5. 最后退回调用方，并附一句说明。
+
+待办梳理另外读取本机配置：`api.config.get().config.agentProfiles` 提供模板的 `provider`、`model`、`modeId`、`thinkingOptionId`、`systemPrompt`，`api.providers.snapshot().entries` 提供可选提供方与模型列表。`list-triage-options` 把两者归一化后返回给界面，任一接口缺失或结构不认识时只返回空数组与一条警告，不抛出错误。解析模板时按 `profileId` 精确匹配，再回落到显式 `provider` 与 `model`，最后才用设置里的值。
 
 子 Agent 调工具时通常没有显式指定目标，走第 3 或第 4 条，提醒会回到父级主控会话，而不是留在子 Agent 里。
 

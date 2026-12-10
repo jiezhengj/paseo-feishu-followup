@@ -48,5 +48,5 @@ export function sourceLabel(source: string): string {
 export function chatKindLabel(chatType: string, isMention: boolean): string {
   if (chatType === "p2p") return "私聊";
   if (isMention) return "群 @我";
-  return "群聊";
+  return "群动态";
 }

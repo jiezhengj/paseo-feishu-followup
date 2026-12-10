@@ -5,6 +5,7 @@ import {
   dispatchInboxToAgent,
   dispatchInboxToNewAgent,
   getState,
+  listTriageOptions,
   markInboxItem,
   refreshNow,
   runAiTriage,
@@ -76,8 +77,16 @@ export default function contribute(server: PluginServerContext) {
     service.dispatchToNewAgent(input.messageIds, input.workspaceId, input.provider),
   );
 
+  server.handle(listTriageOptions, async () => service.listTriageOptions());
+
   server.handle(runAiTriage, async (input) =>
-    service.runTriage({ agentId: input.agentId, workspaceId: input.workspaceId }),
+    service.runTriage({
+      agentId: input.agentId,
+      workspaceId: input.workspaceId,
+      profileId: input.profileId,
+      provider: input.provider,
+      model: input.model,
+    }),
   );
 
   server.handle(stateStream, (_input, context) => {

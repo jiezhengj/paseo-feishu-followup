@@ -12,7 +12,8 @@ export function FeishuSidebarItem({ theme, layout, currentScreen, openScreen }: 
   const [state, setState] = useState<PublicState | null>(null);
   useSubscription(stateStream, {}, setState);
 
-  const newInbox = state?.counts.newInbox ?? 0;
+  // Low priority group traffic never raises the sidebar badge.
+  const newInbox = state?.counts.newBadgeInbox ?? 0;
   const active = state?.counts.activeFollowups ?? 0;
   const badge = newInbox > 0 ? newInbox : 0;
 

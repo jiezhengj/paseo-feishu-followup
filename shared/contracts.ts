@@ -3,7 +3,7 @@ import { z } from "zod";
 
 export const chatKindSchema = z.enum(["p2p", "group", "unknown"]);
 export const followupStatusSchema = z.enum(["active", "timed_out", "closed"]);
-export const inboxPrioritySchema = z.enum(["high", "medium"]);
+export const inboxPrioritySchema = z.enum(["high", "medium", "low"]);
 export const inboxStatusSchema = z.enum(["new", "done", "ignored"]);
 
 export const followupSchema = z.object({
@@ -60,6 +60,7 @@ export const publicStateSchema = z.object({
   counts: z.object({
     activeFollowups: z.number(),
     newInbox: z.number(),
+    newBadgeInbox: z.number(),
     totalInbox: z.number(),
   }),
   followupScanAt: z.number(),
@@ -77,6 +78,39 @@ export const publicStateSchema = z.object({
 export type PublicFollowup = z.infer<typeof followupSchema>;
 export type PublicInboxItem = z.infer<typeof inboxItemSchema>;
 export type PublicState = z.infer<typeof publicStateSchema>;
+
+export const triageProfileSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  provider: z.string(),
+  model: z.string(),
+  modeId: z.string(),
+  thinkingOptionId: z.string(),
+  systemPrompt: z.string(),
+  notes: z.string(),
+});
+
+export const triageModelSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  isDefault: z.boolean(),
+});
+
+export const triageProviderSchema = z.object({
+  provider: z.string(),
+  label: z.string(),
+  models: z.array(triageModelSchema),
+});
+
+export const triageOptionsSchema = z.object({
+  profiles: z.array(triageProfileSchema),
+  providers: z.array(triageProviderSchema),
+  warnings: z.array(z.string()),
+});
+
+export type PublicTriageProfile = z.infer<typeof triageProfileSchema>;
+export type PublicTriageProvider = z.infer<typeof triageProviderSchema>;
+export type TriageOptions = z.infer<typeof triageOptionsSchema>;
 
 export const testConnectionResultSchema = z.object({
   ok: z.boolean(),
@@ -149,11 +183,20 @@ export const dispatchInboxToNewAgent = defineRpc({
   output: actionResultSchema,
 });
 
+export const listTriageOptions = defineRpc({
+  name: "feishu-followup.list-triage-options",
+  input: z.object({}),
+  output: triageOptionsSchema,
+});
+
 export const runAiTriage = defineRpc({
   name: "feishu-followup.run-ai-triage",
   input: z.object({
     agentId: z.string().optional(),
     workspaceId: z.string().optional(),
+    profileId: z.string().optional(),
+    provider: z.string().optional(),
+    model: z.string().optional(),
   }),
   output: actionResultSchema,
 });

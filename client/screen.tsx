@@ -17,12 +17,18 @@ import {
   dispatchInboxToAgent,
   dispatchInboxToNewAgent,
   getState,
+  listTriageOptions,
   markInboxItem,
   refreshNow,
   runAiTriage,
   stateStream,
 } from "../shared/contracts.ts";
-import type { PublicFollowup, PublicInboxItem, PublicState } from "../shared/contracts.ts";
+import type {
+  PublicFollowup,
+  PublicInboxItem,
+  PublicState,
+  TriageOptions,
+} from "../shared/contracts.ts";
 import type { ActionOutcome } from "../shared/types.ts";
 import {
   chatKindLabel,
@@ -35,7 +41,7 @@ import {
 } from "./format.ts";
 
 type Tab = "inbox" | "followups";
-type Filter = "all" | "high" | "mention" | "handled";
+type Filter = "all" | "high" | "mention" | "group" | "handled";
 
 const SURFACE_GAP = 10;
 
@@ -219,12 +225,52 @@ function WorkspaceOption({
   );
 }
 
+function ChoiceChip({
+  theme,
+  label,
+  active,
+  onPress,
+}: {
+  theme: PluginTheme;
+  label: string;
+  active: boolean;
+  onPress(): void;
+}) {
+  return (
+    <Pressable
+      onPress={onPress}
+      style={{
+        paddingVertical: 6,
+        paddingHorizontal: 12,
+        borderRadius: 999,
+        borderWidth: 1,
+        borderColor: active ? theme.colors.accent : theme.colors.border,
+        backgroundColor: active ? theme.colors.accent : theme.colors.surface1,
+      }}
+    >
+      <Text
+        style={{
+          color: active ? theme.colors.accentForeground : theme.colors.foreground,
+          fontSize: 12,
+        }}
+        numberOfLines={1}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
 export function FeishuFollowupScreen({ theme, layout, host, navigation }: PluginScreenProps) {
   const [state, setState] = useState<PublicState | null>(null);
   const [tab, setTab] = useState<Tab>("inbox");
   const [filter, setFilter] = useState<Filter>("all");
   const [pickTargets, setPickTargets] = useState<string[]>([]);
-  const [triagePicker, setTriagePicker] = useState(null as "agent" | "workspace" | null);
+  const [triagePicker, setTriagePicker] = useState(false);
+  const [triageOptions, setTriageOptions] = useState<TriageOptions | null>(null);
+  const [triageWorkspace, setTriageWorkspace] = useState("");
+  const [triageProvider, setTriageProvider] = useState("");
+  const [triageModel, setTriageModel] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const [picker, setPicker] = useState(null as "agent" | "workspace" | null);
   const [busy, setBusy] = useState("");
@@ -237,6 +283,7 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
   const refreshRpc = useRpc(refreshNow);
   const markRpc = useRpc(markInboxItem);
   const triageRpc = useRpc(runAiTriage);
+  const triageOptionsRpc = useRpc(listTriageOptions);
   const dispatchAgentRpc = useRpc(dispatchInboxToAgent);
   const dispatchNewRpc = useRpc(dispatchInboxToNewAgent);
   const closeRpc = useRpc(closeFollowup);
@@ -281,6 +328,20 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
     }
   };
 
+  const openTriagePicker = async () => {
+    setTriagePicker(true);
+    if (triageOptions) return;
+    try {
+      setTriageOptions(await triageOptionsRpc({}));
+    } catch (error) {
+      setTriageOptions({
+        profiles: [],
+        providers: [],
+        warnings: [error instanceof Error ? error.message : String(error)],
+      });
+    }
+  };
+
   /** Tries the saved triage target first, then asks the user to pick one. */
   const startTriage = async () => {
     if (busy) return;
@@ -290,7 +351,7 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
       if (result.ok) {
         toast.show(result.message, { variant: "success" });
       } else {
-        setTriagePicker("agent");
+        void openTriagePicker();
       }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -320,6 +381,7 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
     if (isHandled(item)) return false;
     if (filter === "high") return item.priority === "high";
     if (filter === "mention") return item.isMention;
+    if (filter === "group") return item.priority === "low" && item.status === "new";
     return true;
   });
 
@@ -349,7 +411,11 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <Badge
               theme={theme}
-              text={chatKindLabel(item.chatType, item.isMention)}
+              text={
+                item.priority === "low"
+                  ? "群动态 · 低优"
+                  : chatKindLabel(item.chatType, item.isMention)
+              }
               tone={item.priority === "high" ? "accent" : "muted"}
             />
             <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }} numberOfLines={1}>
@@ -617,6 +683,7 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
           <Chip theme={theme} label="全部" active={filter === "all"} onPress={() => setFilter("all")} />
           <Chip theme={theme} label="私聊优先" active={filter === "high"} onPress={() => setFilter("high")} />
           <Chip theme={theme} label="群里 @我" active={filter === "mention"} onPress={() => setFilter("mention")} />
+          <Chip theme={theme} label="群动态" active={filter === "group"} onPress={() => setFilter("group")} />
           <Chip
             theme={theme}
             label={`已处理 ${inbox.filter(isHandled).length}`}
@@ -680,7 +747,7 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
             <View style={{ padding: 24, gap: 6 }}>
               <Text style={{ color: theme.colors.foreground, fontSize: 14 }}>收件箱是空的</Text>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                插件会按设置的间隔读取私聊和群里 @我 的消息，只保存在本机。
+                插件会按设置的间隔读取私聊、群里 @我 的消息，也可以按设置收集群动态，全部只保存在本机。
               </Text>
             </View>
           ) : (
@@ -790,73 +857,165 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
       </Modal>
 
       <Modal
-        title="选择梳理会话"
-        open={triagePicker === "agent"}
-        onOpenChange={(open) => setTriagePicker(open ? "agent" : null)}
+        title="选择待办梳理方式"
+        open={triagePicker}
+        onOpenChange={setTriagePicker}
       >
         <Modal.Content scrollable>
-          <View style={{ gap: 8 }}>
+          <View style={{ gap: 14 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              {agents.length === 0
-                ? "当前没有活跃会话，可以在工作区里新建一个。"
-                : "选一个会话，让它立刻梳理收件箱里的待处理消息"}
+              只影响这次把收件箱整理成待办，不影响之后把消息派给哪个会话。可以临时换一个额度更足的模型。
             </Text>
-            {agents.slice(0, 40).map((agentRef) => (
-              <AgentOption
-                key={agentRef.key}
-                theme={theme}
-                agentRef={agentRef}
-                onPress={() => {
-                  void run(
-                    "triage-agent",
-                    () => triageRpc({ agentId: agentRef.id }),
-                    () => setTriagePicker(null),
-                  );
-                }}
-              />
-            ))}
-            <ActionButton
-              theme={theme}
-              label="改为在工作区新建会话"
-              icon="Plus"
-              onPress={() => setTriagePicker("workspace")}
-            />
-          </View>
-        </Modal.Content>
-      </Modal>
 
-      <Modal
-        title="选择梳理工作区"
-        open={triagePicker === "workspace"}
-        onOpenChange={(open) => setTriagePicker(open ? "workspace" : null)}
-      >
-        <Modal.Content scrollable>
-          <View style={{ gap: 8 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              {workspaces.length === 0
-                ? "还没有工作区，请先在 Paseo 里创建一个。"
-                : "选一个工作区，新建会话后由它梳理这批消息"}
-            </Text>
-            {workspaces.slice(0, 40).map((workspaceRef) => (
-              <WorkspaceOption
-                key={workspaceRef.key}
-                theme={theme}
-                workspaceRef={workspaceRef}
-                onPress={() => {
-                  void run(
-                    "triage-workspace",
-                    () => triageRpc({ workspaceId: workspaceRef.id }),
-                    () => setTriagePicker(null),
-                  );
-                }}
-              />
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>工作区</Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                新建梳理会话时使用，已有会话不受影响
+              </Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                <ChoiceChip
+                  theme={theme}
+                  label="自动选择"
+                  active={triageWorkspace === ""}
+                  onPress={() => setTriageWorkspace("")}
+                />
+                {workspaces.slice(0, 20).map((workspaceRef) => (
+                  <ChoiceChip
+                    key={workspaceRef.key}
+                    theme={theme}
+                    label={workspaceRef.id.slice(0, 8)}
+                    active={triageWorkspace === workspaceRef.id}
+                    onPress={() => setTriageWorkspace(workspaceRef.id)}
+                  />
+                ))}
+              </View>
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>派给已有会话</Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {agents.length === 0 ? "当前没有活跃会话" : "让某个会话立刻梳理这批消息"}
+              </Text>
+              {agents.slice(0, 12).map((agentRef) => (
+                <AgentOption
+                  key={agentRef.key}
+                  theme={theme}
+                  agentRef={agentRef}
+                  onPress={() => {
+                    void run(
+                      "triage-agent",
+                      () => triageRpc({ agentId: agentRef.id }),
+                      () => setTriagePicker(false),
+                    );
+                  }}
+                />
+              ))}
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>Paseo 智能体模板</Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {triageOptions === null
+                  ? "正在读取本机模板..."
+                  : triageOptions.profiles.length === 0
+                    ? "还没有配置智能体模板，可以在 Paseo 设置里添加"
+                    : "用模板自带的提供方、模型与提示词新建一个梳理会话"}
+              </Text>
+              {triageOptions?.profiles.map((profile) => (
+                <Pressable
+                  key={profile.id}
+                  onPress={() => {
+                    void run(
+                      "triage-profile",
+                      () =>
+                        triageRpc({
+                          profileId: profile.id,
+                          workspaceId: triageWorkspace || undefined,
+                        }),
+                      () => setTriagePicker(false),
+                    );
+                  }}
+                  style={{
+                    padding: 12,
+                    borderRadius: 10,
+                    backgroundColor: theme.colors.surface1,
+                    gap: 3,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: 14 }} numberOfLines={1}>
+                    {profile.name}
+                  </Text>
+                  <Text
+                    style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                    numberOfLines={1}
+                  >
+                    {[profile.provider, profile.model].filter(Boolean).join(" / ") || profile.id}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>指定提供方与模型</Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {triageOptions === null
+                  ? "正在读取可用模型..."
+                  : triageOptions.providers.length === 0
+                    ? "没有读到可用的提供方，可在设置页手动填写"
+                    : "先选提供方，再点模型，立即用它梳理一次"}
+              </Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                {triageOptions?.providers.map((provider) => (
+                  <ChoiceChip
+                    key={provider.provider}
+                    theme={theme}
+                    label={provider.label}
+                    active={
+                      (triageProvider || triageOptions.providers[0]?.provider) === provider.provider
+                    }
+                    onPress={() => {
+                      setTriageProvider(provider.provider);
+                      setTriageModel("");
+                    }}
+                  />
+                ))}
+              </View>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                {(triageOptions?.providers.find(
+                  (provider) =>
+                    provider.provider === (triageProvider || triageOptions.providers[0]?.provider),
+                )?.models ?? []).map((model) => (
+                  <ChoiceChip
+                    key={model.id}
+                    theme={theme}
+                    label={model.label}
+                    active={triageModel === model.id}
+                    onPress={() => {
+                      const provider =
+                        triageProvider || triageOptions?.providers[0]?.provider || "";
+                      setTriageProvider(provider);
+                      setTriageModel(model.id);
+                      void run(
+                        "triage-model",
+                        () =>
+                          triageRpc({
+                            provider,
+                            model: model.id,
+                            workspaceId: triageWorkspace || undefined,
+                          }),
+                        () => setTriagePicker(false),
+                      );
+                    }}
+                  />
+                ))}
+              </View>
+            </View>
+
+            {triageOptions?.warnings.map((warning) => (
+              <Text key={warning} style={{ color: theme.colors.statusWarning, fontSize: 11 }}>
+                {warning}
+              </Text>
             ))}
-            <ActionButton
-              theme={theme}
-              label="改为派给已有会话"
-              icon="Send"
-              onPress={() => setTriagePicker("agent")}
-            />
           </View>
         </Modal.Content>
       </Modal>
