@@ -97,7 +97,12 @@ async function main(): Promise<void> {
   const identity = await client.whoami();
   console.log(`登录身份：${identity.userName || "未知"}（${mask(identity.openId)}）`);
   console.log(`token 状态：${identity.tokenStatus || "未知"}`);
-  if (identity.tokenStatus && identity.tokenStatus !== "ready" && identity.tokenStatus !== "valid") {
+  if (
+    identity.tokenStatus &&
+    identity.tokenStatus !== "ready" &&
+    identity.tokenStatus !== "valid" &&
+    identity.tokenStatus !== "needs_refresh"
+  ) {
     console.log("提示：token 尚未就绪，请先运行 lark-cli auth login --as user");
   }
 

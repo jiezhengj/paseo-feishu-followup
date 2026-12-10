@@ -300,12 +300,16 @@ export class FeishuFollowupService {
     };
     try {
       const identity: LarkIdentity = await this.clientFor(effective).whoami();
-      const tokenReady = identity.tokenStatus === "ready" || identity.tokenStatus === "valid";
+      const tokenReady =
+        identity.tokenStatus === "ready" ||
+        identity.tokenStatus === "valid" ||
+        identity.tokenStatus === "needs_refresh";
       const ok = identity.identity === "user" && tokenReady;
+      const refreshNote = identity.tokenStatus === "needs_refresh" ? "，令牌将在下次请求时自动续期" : "";
       this.connection = {
         status: ok ? "ready" : "error",
         message: ok
-          ? `已连接，以用户身份读取（${identity.brand || "feishu"}）`
+          ? `已连接，以用户身份读取（${identity.brand || "feishu"}${refreshNote}）`
           : `当前身份 ${identity.identity || "未知"}，令牌状态 ${identity.tokenStatus || "未知"}`,
         userName: identity.userName,
         openId: identity.openId,
