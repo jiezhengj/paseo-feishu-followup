@@ -57,6 +57,33 @@ export function formatAge(from: number, now: number): string {
   return `${Math.round(hours / 24)} 天`;
 }
 
+const HOUR_MS = 60 * 60 * 1000;
+
+/** Has the conversation gone quiet for longer than the idle window? */
+export function isFollowupIdle(
+  followup: FeishuFollowup,
+  now: number,
+  idleHours: number,
+  enabled: boolean,
+): boolean {
+  if (!enabled) return false;
+  if (followup.status !== "active") return false;
+  if (followup.lastReplyAt === null) return false;
+  if (!Number.isFinite(followup.lastReplyAt) || followup.lastReplyAt <= 0) return false;
+  return now - followup.lastReplyAt >= idleHours * HOUR_MS;
+}
+
+/** Has this follow-up already woken its agent as often as the limit allows? */
+export function isFollowupOverReplyLimit(
+  followup: FeishuFollowup,
+  maxReplies: number,
+  enabled: boolean,
+): boolean {
+  if (!enabled) return false;
+  if (followup.status !== "active") return false;
+  return followup.replyCount >= maxReplies;
+}
+
 export function buildReplyWakeText(
   followup: FeishuFollowup,
   replies: readonly RawLarkMessage[],
@@ -74,8 +101,9 @@ export function buildReplyWakeText(
   const extra = replies.length > 5 ? `\n- 另有 ${replies.length - 5} 条新回复` : "";
   return [
     `飞书跟进「${followup.label}」在「${where}」收到 ${replies.length} 条新回复（跟进已持续 ${formatAge(followup.createdAt, now)}）。`,
+    `当前跟进目标：${followup.label}。等待的是这个对话围绕该目标的后续答复。`,
     preview + extra,
-    "请判断是否需要回复或继续处理。该跟进会继续监听，处理完可以关闭它。",
+    "如对方回复已达成该目标或对话已自然收尾，向用户汇总后请调用 close_feishu_followup 结束本次跟进；如仍需继续等待后续答复，保持跟进开启即可。",
   ].join("\n\n");
 }
 
@@ -84,6 +112,22 @@ export function buildTimeoutWakeText(followup: FeishuFollowup, timeoutHours: num
   return [
     `飞书跟进「${followup.label}」在「${where}」已经 ${timeoutHours} 小时没有收到新回复。`,
     "这可能意味着对方还在处理，也可能被遗漏。请决定是否催办、换个方式联系，或者直接关闭这个跟进。",
+  ].join("\n\n");
+}
+
+export function buildIdleCloseText(followup: FeishuFollowup, idleHours: number): string {
+  const where = followup.chatName || followup.chatId;
+  return [
+    `飞书跟进「${followup.label}」在「${where}」已经连续 ${idleHours} 小时没有新回复，看起来这段对话已经自然收尾。`,
+    "本次跟进已自动结束，历史记录仍然保留。如果之后还需要继续等待，可以在飞书面板的历史记录里点击「恢复跟进」。",
+  ].join("\n\n");
+}
+
+export function buildMaxRepliesCloseText(followup: FeishuFollowup, maxReplies: number): string {
+  const where = followup.chatName || followup.chatId;
+  return [
+    `飞书跟进「${followup.label}」在「${where}」已经累计唤醒 ${maxReplies} 次，达到设定的轮次上限，本次跟进已自动结束。`,
+    "如果这段对话还需要继续等待，可以在飞书面板的历史记录里点击「恢复跟进」，计数器会重新开始。",
   ].join("\n\n");
 }
 
@@ -227,6 +271,8 @@ export class FollowupEngine {
         }
       }
 
+      await this.handleLifecycleStops(settings, now);
+
       await this.deps.store.update((draft) => {
         draft.cursors.followup = now;
       });
@@ -284,6 +330,58 @@ export class FollowupEngine {
         if (!target) return;
         target.status = "timed_out";
         target.timeoutNotifiedAt = now;
+        target.updatedAt = now;
+      });
+    }
+  }
+
+  /**
+   * Two graceful stops: a conversation that went quiet after replying, and a
+   * follow-up that already woke its agent as often as the limit allows. Both
+   * notify the agent once and keep the record in history.
+   */
+  private async handleLifecycleStops(
+    settings: FeishuSettingsValues,
+    now: number,
+  ): Promise<void> {
+    const candidates = this.deps.store
+      .snapshot()
+      .followups.filter(
+        (item) =>
+          isFollowupIdle(
+            item,
+            now,
+            settings.followupIdleCloseHours,
+            settings.followupIdleCloseEnabled,
+          ) ||
+          isFollowupOverReplyLimit(
+            item,
+            settings.followupMaxReplies,
+            settings.followupMaxRepliesEnabled,
+          ),
+      );
+
+    for (const followup of candidates) {
+      const idle = isFollowupIdle(
+        followup,
+        now,
+        settings.followupIdleCloseHours,
+        settings.followupIdleCloseEnabled,
+      );
+      const text = idle
+        ? buildIdleCloseText(followup, settings.followupIdleCloseHours)
+        : buildMaxRepliesCloseText(followup, settings.followupMaxReplies);
+      try {
+        await this.deps.wake(followup.targetAgentId, text);
+      } catch (error) {
+        this.deps.log(`发送跟进收尾提醒失败：${followup.id}`, error);
+        continue;
+      }
+      await this.deps.store.update((draft) => {
+        const target = draft.followups.find((item) => item.id === followup.id);
+        if (!target || target.status !== "active") return;
+        target.status = "closed";
+        target.closedAt = now;
         target.updatedAt = now;
       });
     }

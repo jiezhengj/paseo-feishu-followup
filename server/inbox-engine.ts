@@ -2,6 +2,7 @@ import type { FeishuSettingsValues } from "../shared/settings.ts";
 import type { InboxItem, RawLarkMessage } from "../shared/types.ts";
 import type { LarkClient, SearchMessagesInput } from "./lark-client.ts";
 import { isQuietHours } from "./quiet-hours.ts";
+import { pruneMutedChats } from "./store.ts";
 import type { FeishuStore } from "./store.ts";
 
 export function isBotMessage(message: RawLarkMessage): boolean {
@@ -84,6 +85,8 @@ export interface InboxCandidateOptions {
   consumedByFollowups: ReadonlySet<string>;
   /** Extra message ids to ignore, for example ones already seen this poll. */
   extraIds?: ReadonlySet<string>;
+  /** Conversations the user muted; expired ones are removed before polling. */
+  mutedChatIds?: ReadonlySet<string>;
 }
 
 export function selectInboxCandidates(
@@ -110,6 +113,7 @@ export function selectInboxCandidates(
       continue;
     }
     seen.add(message.messageId);
+    if (options.mutedChatIds?.has(message.chatId)) continue;
     if (options.knownIds.has(message.messageId)) continue;
     if (options.consumedByFollowups.has(message.messageId)) continue;
     if (options.extraIds?.has(message.messageId)) continue;
@@ -307,6 +311,14 @@ export class InboxEngine {
       const client = this.deps.getClient(settings);
       const state = this.deps.store.snapshot();
       const activeFollowups = state.followups.filter((item) => item.status === "active");
+      // Expired mutes fall away on their own, so a 24 hour mute needs no cleanup job.
+      const mutedChats = pruneMutedChats(state.mutedChats, now);
+      if (mutedChats.length !== state.mutedChats.length) {
+        await this.deps.store.update((draft) => {
+          draft.mutedChats = mutedChats;
+        });
+      }
+      const mutedChatIds = new Set(mutedChats.map((item) => item.chatId));
 
       let myOpenId = state.meta.myOpenId.trim();
       if (myOpenId === "") {
@@ -396,6 +408,7 @@ export class InboxEngine {
         filterBots: settings.inboxFilterBots,
         knownIds,
         consumedByFollowups: consumed,
+        mutedChatIds,
       });
 
       if (candidates.length > 0) {

@@ -98,6 +98,9 @@ interface StoredState {
 5. 按 `chatId` 分组，每组拉一次最近 50 条消息，每个跟进用 `selectNewReplies` 过滤。
 6. 有新回复：先唤醒，成功后才把消息 id 追加到 `seenMessageIds` 并更新 `replyCount` 与 `lastReplyAt`。
 7. 每轮最多检查 10 个会话，避免一次扫太多。
+8. 写入新回复之后再看两类生命周期熔断，二者都只对 `active` 生效，并且只提醒一次：`isFollowupIdle` 判断 `lastReplyAt` 距今是否超过 `followupIdleCloseHours`，`isFollowupOverReplyLimit` 判断 `replyCount` 是否达到 `followupMaxReplies`。触发时先唤醒一次收尾提醒，成功后再把状态改为 `closed` 并写入 `closedAt`。
+9. 唤醒成功才增加 `replyCount`。轮次上限统计的是唤醒次数，不是消息条数，同一条消息不会被重复计数。
+10. 关闭只改状态：`reopenFollowup` 把 `closed` 或 `timed_out` 改回 `active`，清空 `timeoutNotifiedAt`、`closedAt`，把 `replyCount` 归零，并把 `seenMessageIds` 并入 `baselineMessageIds`，避免恢复后立刻被旧回复再次唤醒。
 
 `selectNewReplies` 的过滤条件必须同时满足：未删除、id 非空、不在 `baselineMessageIds ∪ seenMessageIds`、发送者不是自己、话题跟进的 `threadId` 一致。
 
@@ -114,9 +117,19 @@ interface StoredState {
 7. 自动分诊开启且配置了目标时，只把本轮新增的高优条目拼成一段提示词，唤醒指定会话；没有会话则按待办梳理设置新建。`low` 条目永远不触发自动分诊。成功后给这些条目打 `triagedAt`。
 8. 收件箱页的分组计数与侧边栏红点分开：`counts.newInbox` 是全部待处理数，`counts.newBadgeInbox` 只统计 `high` 与 `medium`，侧边栏使用后者，避免普通群动态把红点变成噪音。
 9. 手动梳理接口接受可选的 `agentId`、`workspaceId`、`profileId`、`provider`、`model`，逐项覆盖设置里的目标，UI 在未配置时用它完成当场选择；测试连接接口同样接受可选的 `larkCliPath` 与 `larkProfile`，便于保存前验证。
-10. 待办梳理与消息派发是两条独立路径：`run-ai-triage` 只决定由谁整理这批消息，`dispatch-inbox-to-agent` 与 `dispatch-inbox-to-new-agent` 仍然只使用调用方传入的会话或工作区。移植时不要复用同一个可变的「当前目标」变量。
+10. 静默：`mutedChats` 里每项包含 `chatId`、`chatName`、`mutedAt` 与 `expiresAt`，`null` 表示永久。每轮先调用 `pruneMutedChats` 清掉已过期项并写回，再把剩余 `chatId` 传给候选过滤，命中的会话整轮跳过。静默与「关闭跟进」是两件事，关闭跟进绝不写入 `mutedChats`。
+11. 派发后继续跟进：`dispatch-inbox-to-agent` 与 `dispatch-inbox-to-new-agent` 接受可选 `alsoFollowup`，默认 `false` 保持兼容，界面弹窗默认勾选后传 `true`。为涉及的去重 `chatId`（群消息附带 `threadId`）建立指向目标会话的跟进，基线就是本次派发的消息 id。同一 `chatId + threadId` 已存在活跃跟进时，相同目标只更新名称，不同目标先把旧记录标为 `closed` 并保留，再新建。
+12. 待办梳理与消息派发是两条独立路径：`run-ai-triage` 只决定由谁整理这批消息，`dispatch-inbox-to-agent` 与 `dispatch-inbox-to-new-agent` 仍然只使用调用方传入的会话或工作区。移植时不要复用同一个可变的「当前目标」变量。
 
 两个引擎都允许 `pollOnce()` 被手动调用，界面上的「刷新」和测试都依赖这一点。定时器用 `setTimeout` 递归调度，并调用 `.unref()`，避免阻塞进程退出。
+
+# 生命周期与静默的边界
+
+- 超时、空闲结单、轮次上限互不替代：超时针对从未回复的跟进，空闲结单针对回复后长期安静，轮次上限针对仍在持续回复但已处理很多轮的对话。三者都只提醒一次。
+- 结单提醒本身也走唤醒出口，失败时保持 `active`，下一轮再试，避免状态和实际通知不一致。
+- 恢复跟进不重建记录，保留原 `id` 与历史，只重置计数与结束标记。
+- 静默是收件箱侧的过滤器，不阻止已存在的跟进继续唤醒；两者不要共用一个状态字段。
+- 所有时间比较使用注入的 `now()`，测试里可以自由推进时钟。
 
 # 唤醒适配层
 
@@ -270,6 +283,8 @@ constructor(private readonly deps: Deps) {}
 收件箱每次从 `cursor - 10 分钟` 开始，会有重复消息。去重靠消息 id，不靠时间。不要把重叠去掉，否则慢消息会漏。
 
 ## 超时提醒只发一次
+
+空闲结单与轮次上限遵循同一条规则：先唤醒，成功后再写结束状态。不要先写状态再唤醒，否则一次失败就会让跟进永久静默。
 
 判定超时前先看 `timeoutNotifiedAt`。提醒成功后同时改状态为 `timed_out`，这样下一轮不会再进入跟进列表。
 

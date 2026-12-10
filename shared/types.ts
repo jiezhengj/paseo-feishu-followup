@@ -90,6 +90,15 @@ export interface ConnectionState {
   checkedAt: number;
 }
 
+/** A conversation the user asked to keep out of the inbox for a while. */
+export interface MutedChat {
+  chatId: string;
+  chatName: string;
+  mutedAt: number;
+  /** Epoch milliseconds, or null for a permanent mute. */
+  expiresAt: number | null;
+}
+
 export interface StoreMeta {
   myOpenId: string;
   myName: string;
@@ -104,5 +113,7 @@ export interface StoredState {
   seenMessageIds: string[];
   /** Epoch milliseconds of the last successful scan per scan key (followup, inbox). */
   cursors: Record<string, number>;
+  /** Conversations excluded from the inbox until their mute expires. */
+  mutedChats: MutedChat[];
   meta: StoreMeta;
 }

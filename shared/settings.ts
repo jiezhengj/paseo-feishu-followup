@@ -18,6 +18,11 @@ export const feishuSettingsSchema = z.object({
   followupPollIntervalSeconds: z.number().int().min(15).max(3600).default(60),
   followupTimeoutEnabled: z.boolean().default(true),
   followupTimeoutHours: z.number().int().min(1).max(720).default(72),
+  // 收到回复后长时间静默，或累计唤醒次数达到上限时自动收尾
+  followupIdleCloseEnabled: z.boolean().default(false),
+  followupIdleCloseHours: z.number().int().min(1).max(720).default(24),
+  followupMaxRepliesEnabled: z.boolean().default(true),
+  followupMaxReplies: z.number().int().min(1).max(200).default(10),
 
   // 被动收件箱
   inboxEnabled: z.boolean().default(true),
@@ -64,6 +69,8 @@ export const DEFAULT_SETTINGS: FeishuSettingsValues = feishuSettingsSchema.parse
 export const LIMITS = {
   followupPollIntervalSeconds: { min: 15, max: 3600 },
   followupTimeoutHours: { min: 1, max: 720 },
+  followupIdleCloseHours: { min: 1, max: 720 },
+  followupMaxReplies: { min: 1, max: 200 },
   inboxPollIntervalSeconds: { min: 30, max: 3600 },
   inboxRetentionDays: { min: 1, max: 90 },
   catchupMaxHours: { min: 1, max: 168 },

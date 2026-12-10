@@ -19,7 +19,10 @@ import {
   getState,
   listTriageOptions,
   markInboxItem,
+  muteChat,
   refreshNow,
+  reopenFollowup,
+  unmuteChat,
   runAiTriage,
   stateStream,
 } from "../shared/contracts.ts";
@@ -119,6 +122,40 @@ function ActionButton({
     >
       {icon ? <Icon name={icon} size={13} color={color} /> : null}
       <Text style={{ color, fontSize: 12, fontWeight: "600" }}>{label}</Text>
+    </Pressable>
+  );
+}
+
+function FollowupCheckbox({
+  theme,
+  value,
+  onChange,
+}: {
+  theme: PluginTheme;
+  value: boolean;
+  onChange(next: boolean): void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="checkbox"
+      accessibilityState={{ checked: value }}
+      accessibilityLabel="同时持续跟进该对话后续回复"
+      onPress={() => onChange(!value)}
+      style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 4 }}
+    >
+      <Icon
+        name={value ? "CheckSquare" : "Square"}
+        size={16}
+        color={value ? theme.colors.accent : theme.colors.foregroundMuted}
+      />
+      <View style={{ flex: 1 }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>
+          同时持续跟进该对话后续回复
+        </Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+          默认开启。对方之后回复时，会自动唤醒这个会话。
+        </Text>
+      </View>
     </Pressable>
   );
 }
@@ -273,11 +310,17 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
   const [triageModel, setTriageModel] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const [picker, setPicker] = useState(null as "agent" | "workspace" | null);
+  const [alsoFollowup, setAlsoFollowup] = useState(true);
+  const [muteTarget, setMuteTarget] = useState<PublicInboxItem | null>(null);
+  const [mutedChats, setMutedChats] = useState<PublicState["mutedChats"]>([]);
   const [busy, setBusy] = useState("");
   const [showHistory, setShowHistory] = useState(false);
   const toast = useToast();
 
-  useSubscription(stateStream, {}, setState);
+  useSubscription(stateStream, {}, (next) => {
+    setState(next);
+    setMutedChats(next.mutedChats);
+  });
 
   const getStateRpc = useRpc(getState);
   const refreshRpc = useRpc(refreshNow);
@@ -288,6 +331,9 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
   const dispatchNewRpc = useRpc(dispatchInboxToNewAgent);
   const closeRpc = useRpc(closeFollowup);
   const deleteRpc = useRpc(deleteFollowup);
+  const reopenRpc = useRpc(reopenFollowup);
+  const muteRpc = useRpc(muteChat);
+  const unmuteRpc = useRpc(unmuteChat);
 
   const agents = useAgents({ where: (agent) => agent.status !== "closed" });
   const workspaces = useWorkspaces();
@@ -296,7 +342,10 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
     let alive = true;
     void getStateRpc({})
       .then((next) => {
-        if (alive) setState(next);
+        if (alive) {
+          setState(next);
+          setMutedChats(next.mutedChats);
+        }
       })
       .catch(() => undefined);
     return () => {
@@ -395,6 +444,7 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
 
   const renderInboxItem = (item: PublicInboxItem) => {
     const checked = selected.includes(item.messageId);
+    const muted = mutedChats.some((entry) => entry.chatId === item.chatId);
     return (
       <View
         key={item.messageId}
@@ -421,6 +471,7 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
             <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }} numberOfLines={1}>
               {item.chatName || item.chatId}
             </Text>
+            {muted ? <Badge theme={theme} text="已静默" tone="warning" /> : null}
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, marginLeft: "auto" }}>
               {formatRelativeTime(item.seenAt)}
             </Text>
@@ -474,6 +525,7 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
                 disabled={busy !== ""}
                 onPress={() => {
                   setPickTargets([item.messageId]);
+                  setAlsoFollowup(true);
                   setPicker("agent");
                 }}
               />
@@ -484,6 +536,7 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
                 disabled={busy !== ""}
                 onPress={() => {
                   setPickTargets([item.messageId]);
+                  setAlsoFollowup(true);
                   setPicker("workspace");
                 }}
               />
@@ -508,6 +561,19 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
                     markRpc({ messageId: item.messageId, status: "ignored" }),
                   )
                 }
+              />
+              <ActionButton
+                theme={theme}
+                label={muted ? "取消静默" : "静默"}
+                icon={muted ? "BellRing" : "BellOff"}
+                disabled={busy !== ""}
+                onPress={() => {
+                  if (!muted) {
+                    setMuteTarget(item);
+                    return;
+                  }
+                  void run(`unmute-${item.chatId}`, () => unmuteRpc({ chatId: item.chatId }));
+                }}
               />
             </View>
           )}
@@ -571,14 +637,23 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
             onPress={() => void run(`close-${item.id}`, () => closeRpc({ id: item.id }))}
           />
         ) : (
-          <ActionButton
-            theme={theme}
-            label="删除记录"
-            icon="Trash2"
-            tone="danger"
-            disabled={busy !== ""}
-            onPress={() => void run(`delete-${item.id}`, () => deleteRpc({ id: item.id }))}
-          />
+          <>
+            <ActionButton
+              theme={theme}
+              label="恢复跟进"
+              icon="RotateCcw"
+              disabled={busy !== ""}
+              onPress={() => void run(`reopen-${item.id}`, () => reopenRpc({ id: item.id }))}
+            />
+            <ActionButton
+              theme={theme}
+              label="删除记录"
+              icon="Trash2"
+              tone="danger"
+              disabled={busy !== ""}
+              onPress={() => void run(`delete-${item.id}`, () => deleteRpc({ id: item.id }))}
+            />
+          </>
         )}
       </View>
     </View>
@@ -786,6 +861,58 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
       </ScrollView>
 
       <Modal
+        title="静默这个对话"
+        open={muteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setMuteTarget(null);
+        }}
+      >
+        <Modal.Content scrollable>
+          <View style={{ gap: 10 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+              静默后收件箱不再收集「{muteTarget?.chatName || muteTarget?.chatId || ""}」的新消息，已经在收件箱里的条目不受影响，正在进行的跟进也不会结束。
+            </Text>
+            <ActionButton
+              theme={theme}
+              label="静默 24 小时"
+              icon="Clock"
+              disabled={busy !== "" || muteTarget === null}
+              onPress={() => {
+                const target = muteTarget;
+                if (!target) return;
+                void run(
+                  `mute-24-${target.chatId}`,
+                  () => muteRpc({ chatId: target.chatId, chatName: target.chatName, durationHours: 24 }),
+                  () => setMuteTarget(null),
+                );
+              }}
+            />
+            <ActionButton
+              theme={theme}
+              label="永久静默"
+              icon="BellOff"
+              tone="danger"
+              disabled={busy !== "" || muteTarget === null}
+              onPress={() => {
+                const target = muteTarget;
+                if (!target) return;
+                void run(
+                  `mute-forever-${target.chatId}`,
+                  () =>
+                    muteRpc({
+                      chatId: target.chatId,
+                      chatName: target.chatName,
+                      durationHours: null,
+                    }),
+                  () => setMuteTarget(null),
+                );
+              }}
+            />
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      <Modal
         title="派给已有会话"
         open={picker === "agent"}
         onOpenChange={(open) => setPicker(open ? "agent" : null)}
@@ -797,6 +924,11 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
                 ? "当前没有活跃会话。"
                 : `选择接收这 ${pickTargets.length} 条消息的会话`}
             </Text>
+            <FollowupCheckbox
+              theme={theme}
+              value={alsoFollowup}
+              onChange={setAlsoFollowup}
+            />
             {agents.slice(0, 40).map((agentRef) => (
               <AgentOption
                 key={agentRef.key}
@@ -806,7 +938,12 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
                   const ids = pickTargets;
                   void run(
                     "dispatch",
-                    () => dispatchAgentRpc({ messageIds: ids, agentId: agentRef.id }),
+                    () =>
+                      dispatchAgentRpc({
+                        messageIds: ids,
+                        agentId: agentRef.id,
+                        alsoFollowup,
+                      }),
                     () => {
                       setSelected([]);
                       setPickTargets([]);
@@ -832,6 +969,11 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
                 ? "还没有工作区，请先在 Paseo 里创建一个。"
                 : "选择工作区，用默认提供方新建会话并把这批消息交给它"}
             </Text>
+            <FollowupCheckbox
+              theme={theme}
+              value={alsoFollowup}
+              onChange={setAlsoFollowup}
+            />
             {workspaces.slice(0, 40).map((workspaceRef) => (
               <WorkspaceOption
                 key={workspaceRef.key}
@@ -842,7 +984,12 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
                   void run(
                     "dispatch-new",
                     () =>
-                      dispatchNewRpc({ messageIds: ids, workspaceId: workspaceRef.id, provider: "" }),
+                      dispatchNewRpc({
+                        messageIds: ids,
+                        workspaceId: workspaceRef.id,
+                        provider: "",
+                        alsoFollowup,
+                      }),
                     () => {
                       setSelected([]);
                       setPickTargets([]);

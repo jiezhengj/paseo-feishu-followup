@@ -8,6 +8,7 @@ import type {
   InboxItem,
   InboxPriority,
   InboxStatus,
+  MutedChat,
   StoredState,
 } from "../shared/types.ts";
 
@@ -32,6 +33,7 @@ export function createEmptyState(): StoredState {
     inboxItems: [],
     seenMessageIds: [],
     cursors: {},
+    mutedChats: [],
     meta: { myOpenId: "", myName: "", updatedAt: 0 },
   };
 }
@@ -113,6 +115,18 @@ function coerceInboxItem(value: unknown): InboxItem | null {
   };
 }
 
+function coerceMutedChat(value: unknown): MutedChat | null {
+  if (!isRecord(value)) return null;
+  const chatId = stringOf(value.chatId);
+  if (!chatId) return null;
+  return {
+    chatId,
+    chatName: stringOf(value.chatName),
+    mutedAt: numberOf(value.mutedAt),
+    expiresAt: nullableNumber(value.expiresAt),
+  };
+}
+
 export function coerceState(value: unknown): StoredState {
   if (!isRecord(value)) return createEmptyState();
   const cursors: Record<string, number> = {};
@@ -132,6 +146,11 @@ export function coerceState(value: unknown): StoredState {
       : [],
     seenMessageIds: stringList(value.seenMessageIds).slice(-SEEN_MESSAGE_LIMIT),
     cursors,
+    mutedChats: Array.isArray(value.mutedChats)
+      ? value.mutedChats
+          .map(coerceMutedChat)
+          .filter((item): item is MutedChat => item !== null)
+      : [],
     meta: {
       myOpenId: stringOf(meta.myOpenId),
       myName: stringOf(meta.myName),
@@ -145,6 +164,11 @@ export function pruneInboxItems(items: readonly InboxItem[], retentionDays: numb
   const days = Math.min(Math.max(Math.round(retentionDays), 1), 90);
   const cutoff = now - days * 24 * 60 * 60 * 1000;
   return items.filter((item) => item.seenAt >= cutoff);
+}
+
+/** Drops mutes whose window has passed. `null` expiresAt means permanent. */
+export function pruneMutedChats(items: readonly MutedChat[], now: number): MutedChat[] {
+  return items.filter((item) => item.expiresAt === null || item.expiresAt > now);
 }
 
 export function pruneSeenMessageIds(ids: readonly string[], limit = SEEN_MESSAGE_LIMIT): string[] {

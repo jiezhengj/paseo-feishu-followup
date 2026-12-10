@@ -43,6 +43,13 @@ export const inboxItemSchema = z.object({
   triagedAt: z.number().nullable(),
 });
 
+export const mutedChatSchema = z.object({
+  chatId: z.string(),
+  chatName: z.string(),
+  mutedAt: z.number(),
+  expiresAt: z.number().nullable(),
+});
+
 export const connectionSchema = z.object({
   status: z.enum(["unknown", "ready", "error"]),
   message: z.string(),
@@ -67,6 +74,7 @@ export const publicStateSchema = z.object({
   inboxScanAt: z.number(),
   followupEnabled: z.boolean(),
   inboxEnabled: z.boolean(),
+  mutedChats: z.array(mutedChatSchema),
   quietHours: z.object({
     enabled: z.boolean(),
     active: z.boolean(),
@@ -77,6 +85,7 @@ export const publicStateSchema = z.object({
 
 export type PublicFollowup = z.infer<typeof followupSchema>;
 export type PublicInboxItem = z.infer<typeof inboxItemSchema>;
+export type PublicMutedChat = z.infer<typeof mutedChatSchema>;
 export type PublicState = z.infer<typeof publicStateSchema>;
 
 export const triageProfileSchema = z.object({
@@ -161,6 +170,29 @@ export const deleteFollowup = defineRpc({
   output: actionResultSchema,
 });
 
+export const reopenFollowup = defineRpc({
+  name: "feishu-followup.reopen-followup",
+  input: z.object({ id: z.string().min(1) }),
+  output: actionResultSchema,
+});
+
+export const muteChat = defineRpc({
+  name: "feishu-followup.mute-chat",
+  input: z.object({
+    chatId: z.string().min(1),
+    chatName: z.string().default(""),
+    /** Hours to stay quiet, or null for a permanent mute. */
+    durationHours: z.number().int().min(1).max(720).nullable().default(24),
+  }),
+  output: actionResultSchema,
+});
+
+export const unmuteChat = defineRpc({
+  name: "feishu-followup.unmute-chat",
+  input: z.object({ chatId: z.string().min(1) }),
+  output: actionResultSchema,
+});
+
 export const markInboxItem = defineRpc({
   name: "feishu-followup.mark-inbox-item",
   input: z.object({ messageId: z.string().min(1), status: z.enum(["new", "done", "ignored"]) }),
@@ -169,7 +201,11 @@ export const markInboxItem = defineRpc({
 
 export const dispatchInboxToAgent = defineRpc({
   name: "feishu-followup.dispatch-inbox-to-agent",
-  input: z.object({ messageIds: z.array(z.string().min(1)).min(1).max(50), agentId: z.string().min(1) }),
+  input: z.object({
+    messageIds: z.array(z.string().min(1)).min(1).max(50),
+    agentId: z.string().min(1),
+    alsoFollowup: z.boolean().default(false),
+  }),
   output: actionResultSchema,
 });
 
@@ -179,6 +215,7 @@ export const dispatchInboxToNewAgent = defineRpc({
     messageIds: z.array(z.string().min(1)).min(1).max(50),
     workspaceId: z.string().min(1),
     provider: z.string().default(""),
+    alsoFollowup: z.boolean().default(false),
   }),
   output: actionResultSchema,
 });

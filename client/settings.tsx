@@ -12,8 +12,14 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import type { SettingsInputHandle } from "@getpaseo/plugin/client/ui";
-import { listTriageOptions, testConnection } from "../shared/contracts.ts";
-import type { TriageOptions } from "../shared/contracts.ts";
+import {
+  getState,
+  listTriageOptions,
+  testConnection,
+  unmuteChat,
+} from "../shared/contracts.ts";
+import type { PublicState, TriageOptions } from "../shared/contracts.ts";
+import { formatClock } from "./format.ts";
 import {
   DEFAULT_SETTINGS,
   LIMITS,
@@ -57,6 +63,8 @@ function Form({
     larkProfile: useRef<SettingsInputHandle | null>(null),
     followupPollIntervalSeconds: useRef<SettingsInputHandle | null>(null),
     followupTimeoutHours: useRef<SettingsInputHandle | null>(null),
+    followupIdleCloseHours: useRef<SettingsInputHandle | null>(null),
+    followupMaxReplies: useRef<SettingsInputHandle | null>(null),
     inboxPollIntervalSeconds: useRef<SettingsInputHandle | null>(null),
     inboxRetentionDays: useRef<SettingsInputHandle | null>(null),
     inboxGroupAllowlist: useRef<SettingsInputHandle | null>(null),
@@ -69,6 +77,22 @@ function Form({
     triageProvider: useRef<SettingsInputHandle | null>(null),
     triageModel: useRef<SettingsInputHandle | null>(null),
   };
+
+  const [muted, setMuted] = useState<PublicState["mutedChats"]>([]);
+  const stateRpc = useRpc(getState);
+  const unmuteRpc = useRpc(unmuteChat);
+
+  useEffect(() => {
+    let alive = true;
+    void stateRpc({})
+      .then((next) => {
+        if (alive) setMuted(next.mutedChats);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const [triage, setTriage] = useState({
     profileId: values.triageProfileId,
@@ -134,6 +158,20 @@ function Form({
         values.followupPollIntervalSeconds,
         LIMITS.followupPollIntervalSeconds.min,
         LIMITS.followupPollIntervalSeconds.max,
+      ),
+      followupIdleCloseEnabled: flags.followupIdleCloseEnabled,
+      followupIdleCloseHours: parseNumber(
+        textOf(refs.followupIdleCloseHours.current, String(values.followupIdleCloseHours)),
+        values.followupIdleCloseHours,
+        LIMITS.followupIdleCloseHours.min,
+        LIMITS.followupIdleCloseHours.max,
+      ),
+      followupMaxRepliesEnabled: flags.followupMaxRepliesEnabled,
+      followupMaxReplies: parseNumber(
+        textOf(refs.followupMaxReplies.current, String(values.followupMaxReplies)),
+        values.followupMaxReplies,
+        LIMITS.followupMaxReplies.min,
+        LIMITS.followupMaxReplies.max,
       ),
       followupTimeoutEnabled: flags.followupTimeoutEnabled,
       followupTimeoutHours: parseNumber(
@@ -295,6 +333,36 @@ function Form({
             label="超时时长（小时）"
             hint={`${LIMITS.followupTimeoutHours.min} 到 ${LIMITS.followupTimeoutHours.max} 小时，默认 ${DEFAULT_SETTINGS.followupTimeoutHours}`}
             initialValue={String(values.followupTimeoutHours)}
+            onChangeText={noop}
+          />
+          <SettingsSwitch
+            label="回复后静默自动结单"
+            hint="收到过回复后，超过设定时长没有新消息就提醒一次并结束跟进"
+            value={flags.followupIdleCloseEnabled}
+            onValueChange={(value) =>
+              setFlags((current) => ({ ...current, followupIdleCloseEnabled: value }))
+            }
+          />
+          <SettingsInput
+            ref={refs.followupIdleCloseHours}
+            label="静默多久自动结单（小时）"
+            hint={`${LIMITS.followupIdleCloseHours.min} 到 ${LIMITS.followupIdleCloseHours.max} 小时，默认 ${DEFAULT_SETTINGS.followupIdleCloseHours}`}
+            initialValue={String(values.followupIdleCloseHours)}
+            onChangeText={noop}
+          />
+          <SettingsSwitch
+            label="唤醒轮次上限"
+            hint="累计唤醒达到上限后提醒一次并结束跟进，之后可在历史记录里恢复"
+            value={flags.followupMaxRepliesEnabled}
+            onValueChange={(value) =>
+              setFlags((current) => ({ ...current, followupMaxRepliesEnabled: value }))
+            }
+          />
+          <SettingsInput
+            ref={refs.followupMaxReplies}
+            label="最多唤醒次数"
+            hint={`${LIMITS.followupMaxReplies.min} 到 ${LIMITS.followupMaxReplies.max} 次，默认 ${DEFAULT_SETTINGS.followupMaxReplies}`}
+            initialValue={String(values.followupMaxReplies)}
             onChangeText={noop}
           />
         </SettingsCard>
@@ -523,6 +591,44 @@ function Form({
               toast.show("已清空待办梳理的模型选择", { variant: "success" });
             }}
           />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection
+        title="已静默对话"
+        info="静默只会让收件箱跳过这个会话，不会结束正在进行的跟进。到期后自动恢复收集，永久静默需要手动取消。"
+      >
+        <SettingsCard>
+          {muted.length === 0 ? (
+            <SettingsRow label="没有静默中的对话" hint="在收件箱卡片上可以静默 24 小时或永久静默" />
+          ) : (
+            muted.map((item) => (
+              <SettingsAction
+                key={item.chatId}
+                label={item.chatName || item.chatId}
+                hint={
+                  item.expiresAt === null
+                    ? "永久静默"
+                    : `静默至 ${formatClock(item.expiresAt)}`
+                }
+                actionLabel="取消静默"
+                onPress={() => {
+                  void unmuteRpc({ chatId: item.chatId })
+                    .then((result) => {
+                      if (!result.ok) {
+                        toast.error(result.message);
+                        return;
+                      }
+                      setMuted((current) => current.filter((entry) => entry.chatId !== item.chatId));
+                      toast.show(result.message, { variant: "success" });
+                    })
+                    .catch((error: unknown) => {
+                      toast.error(error instanceof Error ? error.message : String(error));
+                    });
+                }}
+              />
+            ))
+          )}
         </SettingsCard>
       </SettingsSection>
 

@@ -5,6 +5,7 @@ import type {
   FeishuFollowup,
   InboxItem,
   InboxStatus,
+  MutedChat,
   StoredState,
 } from "../shared/types.ts";
 import type {
@@ -18,7 +19,7 @@ import { FollowupEngine } from "./followup-engine.ts";
 import { InboxEngine, buildTriagePrompt } from "./inbox-engine.ts";
 import { createLarkClient, type LarkClient, type LarkIdentity } from "./lark-client.ts";
 import { isQuietHours } from "./quiet-hours.ts";
-import { FeishuStore, pruneInboxItems } from "./store.ts";
+import { FeishuStore, pruneInboxItems, pruneMutedChats } from "./store.ts";
 
 export function buildDispatchPrompt(items: readonly InboxItem[]): string {
   const lines = items.slice(0, 20).map((item, index) => {
@@ -253,6 +254,7 @@ export class FeishuFollowupService {
       inboxScanAt: state.cursors.inbox ?? 0,
       followupEnabled: settings.followupEnabled,
       inboxEnabled: settings.inboxEnabled,
+      mutedChats: state.mutedChats.map((item) => ({ ...item })),
       quietHours: {
         enabled: settings.quietHoursEnabled,
         active:
@@ -267,9 +269,13 @@ export class FeishuFollowupService {
   private async prune(settings: FeishuSettingsValues): Promise<void> {
     const state = this.store.snapshot();
     const pruned = pruneInboxItems(state.inboxItems, settings.inboxRetentionDays, this.now());
-    if (pruned.length === state.inboxItems.length) return;
+    const mutes = pruneMutedChats(state.mutedChats, this.now());
+    if (pruned.length === state.inboxItems.length && mutes.length === state.mutedChats.length) {
+      return;
+    }
     await this.store.update((draft) => {
       draft.inboxItems = pruned;
+      draft.mutedChats = mutes;
     });
   }
 
@@ -446,6 +452,153 @@ export class FeishuFollowupService {
     };
   }
 
+  /**
+   * One active follow-up per conversation (and topic). The same target only
+   * refreshes the label; a different target hands over gracefully: the old
+   * record is closed and kept in history instead of being overwritten.
+   */
+  private async ensureFollowups(
+    items: readonly InboxItem[],
+    targetAgentId: string,
+    targetWorkspaceId: string,
+  ): Promise<number> {
+    const groups = new Map<string, InboxItem[]>();
+    for (const item of items) {
+      const threadId = item.chatType === "group" ? item.threadId.trim() : "";
+      const key = `${item.chatId}\u0000${threadId}`;
+      const list = groups.get(key) ?? [];
+      list.push(item);
+      groups.set(key, list);
+    }
+    if (groups.size === 0) return 0;
+
+    const now = this.now();
+    let created = 0;
+    await this.store.update((draft) => {
+      for (const [key, group] of groups) {
+        const [chatId = "", threadId = ""] = key.split("\u0000");
+        const first = group[0];
+        if (!first || !chatId) continue;
+        const label = first.chatName || chatId;
+        const baseline = group.map((item) => item.messageId);
+        const active = draft.followups.find(
+          (item) =>
+            item.status === "active" && item.chatId === chatId && item.threadId === threadId,
+        );
+        if (active) {
+          if (active.targetAgentId === targetAgentId) {
+            if (label) active.label = label;
+            active.baselineMessageIds = [
+              ...new Set([...active.baselineMessageIds, ...baseline]),
+            ].slice(-200);
+            active.updatedAt = now;
+            continue;
+          }
+          active.status = "closed";
+          active.closedAt = now;
+          active.updatedAt = now;
+        }
+        draft.followups.push({
+          id: randomUUID(),
+          label,
+          chatId,
+          chatName: first.chatName,
+          chatType: first.chatType,
+          threadId,
+          baselineMessageIds: baseline,
+          seenMessageIds: [],
+          targetAgentId,
+          targetWorkspaceId,
+          targetSource: "inbox-dispatch",
+          createdAt: now,
+          updatedAt: now,
+          lastReplyAt: null,
+          replyCount: 0,
+          status: "active",
+          timeoutNotifiedAt: null,
+          closedAt: null,
+        });
+        created += 1;
+      }
+    });
+    await this.followups.sync();
+    return created;
+  }
+
+  async reopenFollowup(id: string): Promise<{ ok: boolean; message: string; state: PublicState }> {
+    const now = this.now();
+    let found = false;
+    await this.store.update((draft) => {
+      const target = draft.followups.find((item) => item.id === id);
+      if (!target) return;
+      found = true;
+      if (target.status === "active") return;
+      target.status = "active";
+      target.timeoutNotifiedAt = null;
+      target.closedAt = null;
+      target.replyCount = 0;
+      // Everything already reported becomes the new baseline, so reopening
+      // never re-wakes the agent for old replies.
+      target.baselineMessageIds = [
+        ...new Set([...target.baselineMessageIds, ...target.seenMessageIds]),
+      ].slice(-200);
+      target.seenMessageIds = [];
+      target.updatedAt = now;
+    });
+    await this.followups.sync();
+    return {
+      ok: found,
+      message: found ? "跟进已恢复" : "没有找到这条跟进",
+      state: await this.state(),
+    };
+  }
+
+  async muteChat(
+    chatId: string,
+    chatName = "",
+    durationHours: number | null = 24,
+  ): Promise<{ ok: boolean; message: string; state: PublicState }> {
+    const id = chatId.trim();
+    if (!id) {
+      return { ok: false, message: "缺少会话 id", state: await this.state() };
+    }
+    const now = this.now();
+    const hours =
+      durationHours === null ? null : Math.min(Math.max(Math.round(durationHours), 1), 720);
+    const expiresAt = hours === null ? null : now + hours * 60 * 60 * 1000;
+    let name = chatName.trim();
+    await this.store.update((draft) => {
+      if (!name) {
+        name = draft.inboxItems.find((item) => item.chatId === id)?.chatName ?? "";
+      }
+      const muted: MutedChat = { chatId: id, chatName: name, mutedAt: now, expiresAt };
+      draft.mutedChats = [...draft.mutedChats.filter((item) => item.chatId !== id), muted];
+    });
+    return {
+      ok: true,
+      message:
+        hours === null
+          ? `已永久静默 ${name || id}，收件箱不再收集这个会话`
+          : `已静默 ${name || id} ${hours} 小时，期间收件箱不再收集这个会话`,
+      state: await this.state(),
+    };
+  }
+
+  async unmuteChat(chatId: string): Promise<{ ok: boolean; message: string; state: PublicState }> {
+    const id = chatId.trim();
+    let found = false;
+    await this.store.update((draft) => {
+      const before = draft.mutedChats.length;
+      draft.mutedChats = draft.mutedChats.filter((item) => item.chatId !== id);
+      found = draft.mutedChats.length !== before;
+    });
+    return {
+      ok: found,
+      message: found ? "已取消静默" : "这个会话本来就不在静默列表里",
+      state: await this.state(),
+    };
+  }
+
   async listFollowups(includeClosed = true, targetAgentId?: string): Promise<FeishuFollowup[]> {
     await this.store.load();
     return this.store
@@ -506,6 +659,7 @@ export class FeishuFollowupService {
   async dispatchToAgent(
     messageIds: readonly string[],
     agentId: string,
+    alsoFollowup = false,
   ): Promise<{ ok: boolean; message: string; state: PublicState }> {
     const items = await this.itemsFor(messageIds);
     if (items.length === 0) {
@@ -513,9 +667,15 @@ export class FeishuFollowupService {
     }
     await this.waker.wake(agentId, buildDispatchPrompt(items));
     await this.markDispatched(items, agentId);
+    const followups = alsoFollowup
+      ? await this.ensureFollowups(items, agentId, "")
+      : 0;
     return {
       ok: true,
-      message: `已把 ${items.length} 条消息交给会话 ${agentId}`,
+      message:
+        followups > 0
+          ? `已把 ${items.length} 条消息交给会话 ${agentId}，并建立 ${followups} 条后续跟进`
+          : `已把 ${items.length} 条消息交给会话 ${agentId}`,
       state: await this.state(),
     };
   }
@@ -524,6 +684,7 @@ export class FeishuFollowupService {
     messageIds: readonly string[],
     workspaceId: string,
     provider: string,
+    alsoFollowup = false,
   ): Promise<{ ok: boolean; message: string; state: PublicState }> {
     const api = this.getPaseo();
     if (!api) {
@@ -540,9 +701,15 @@ export class FeishuFollowupService {
       title: `飞书收件箱：${items.length} 条消息`,
     });
     await this.markDispatched(items, created.agentId);
+    const followups = alsoFollowup
+      ? await this.ensureFollowups(items, created.agentId, workspaceId)
+      : 0;
     return {
       ok: true,
-      message: `已新建会话 ${created.agentId}（${created.provider}）处理 ${items.length} 条消息`,
+      message:
+        followups > 0
+          ? `已新建会话 ${created.agentId}（${created.provider}）处理 ${items.length} 条消息，并建立 ${followups} 条后续跟进`
+          : `已新建会话 ${created.agentId}（${created.provider}）处理 ${items.length} 条消息`,
       state: await this.state(),
     };
   }

@@ -7,10 +7,13 @@ import {
   getState,
   listTriageOptions,
   markInboxItem,
+  muteChat,
   refreshNow,
+  reopenFollowup,
   runAiTriage,
   stateStream,
   testConnection,
+  unmuteChat,
 } from "./shared/contracts.ts";
 import { feishuSettings } from "./shared/settings.ts";
 import { FEISHU_SYSTEM_PROMPT, buildFollowupTools } from "./server/agent-tools.ts";
@@ -69,12 +72,25 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(markInboxItem, async (input) => service.markInboxItem(input.messageId, input.status));
 
+  server.handle(reopenFollowup, async (input) => service.reopenFollowup(input.id));
+
+  server.handle(muteChat, async (input) =>
+    service.muteChat(input.chatId, input.chatName, input.durationHours),
+  );
+
+  server.handle(unmuteChat, async (input) => service.unmuteChat(input.chatId));
+
   server.handle(dispatchInboxToAgent, async (input) =>
-    service.dispatchToAgent(input.messageIds, input.agentId),
+    service.dispatchToAgent(input.messageIds, input.agentId, input.alsoFollowup),
   );
 
   server.handle(dispatchInboxToNewAgent, async (input) =>
-    service.dispatchToNewAgent(input.messageIds, input.workspaceId, input.provider),
+    service.dispatchToNewAgent(
+      input.messageIds,
+      input.workspaceId,
+      input.provider,
+      input.alsoFollowup,
+    ),
   );
 
   server.handle(listTriageOptions, async () => service.listTriageOptions());
