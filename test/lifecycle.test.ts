@@ -433,3 +433,50 @@ test("the reply limit can be turned off", async () => {
     await fixture.cleanup();
   }
 });
+
+test("the inbox state is ordered newest first", async () => {
+  const { service, store, cleanup } = await serviceFixture();
+  try {
+    await store.update((draft) => {
+      draft.inboxItems = [
+        inboxItem({ messageId: "om_old", seenAt: NOW - 3 * HOUR, createTime: "2026-01-01 09:00" }),
+        inboxItem({ messageId: "om_mid", seenAt: NOW - 2 * HOUR, createTime: "2026-01-01 10:00" }),
+        inboxItem({ messageId: "om_new", seenAt: NOW - HOUR, createTime: "2026-01-01 11:00" }),
+      ];
+    });
+
+    const state = await service.state();
+    assert.deepEqual(
+      state.inboxItems.map((item) => item.messageId),
+      ["om_new", "om_mid", "om_old"],
+    );
+    assert.deepEqual(
+      (await service.inboxItems("new")).map((item) => item.messageId),
+      ["om_new", "om_mid", "om_old"],
+    );
+  } finally {
+    await cleanup();
+  }
+});
+
+test("one poll batch orders by the Feishu timestamp", async () => {
+  const { service, store, cleanup } = await serviceFixture();
+  try {
+    const seenAt = NOW - HOUR;
+    await store.update((draft) => {
+      draft.inboxItems = [
+        inboxItem({ messageId: "om_09", seenAt, createTime: "2026-01-01 09:00" }),
+        inboxItem({ messageId: "om_11", seenAt, createTime: "2026-01-01 11:00" }),
+        inboxItem({ messageId: "om_10", seenAt, createTime: "2026-01-01 10:00" }),
+      ];
+    });
+
+    const state = await service.state();
+    assert.deepEqual(
+      state.inboxItems.map((item) => item.messageId),
+      ["om_11", "om_10", "om_09"],
+    );
+  } finally {
+    await cleanup();
+  }
+});

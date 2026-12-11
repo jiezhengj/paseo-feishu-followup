@@ -24,6 +24,17 @@ import { createLarkClient, type LarkClient, type LarkClientConfig, type LarkIden
 import { isQuietHours } from "./quiet-hours.ts";
 import { FeishuStore, pruneInboxItems, pruneMutedChats } from "./store.ts";
 
+/**
+ * Newest first. A poll batch stamps one `seenAt` on every message it found, so
+ * the Feishu time breaks the tie and the id keeps the order stable.
+ */
+export function compareInboxItems(left: InboxItem, right: InboxItem): number {
+  if (right.seenAt !== left.seenAt) return right.seenAt - left.seenAt;
+  if (right.createTime !== left.createTime) return right.createTime > left.createTime ? 1 : -1;
+  if (right.messageId === left.messageId) return 0;
+  return right.messageId > left.messageId ? 1 : -1;
+}
+
 export function buildDispatchPrompt(items: readonly InboxItem[], ownerName = ""): string {
   const lines = items.slice(0, 20).map((item, index) => {
     const sender = item.senderName || item.senderId || "未知成员";
@@ -316,7 +327,7 @@ export class FeishuFollowupService {
     const newBadgeInbox = newItems.filter((item) => item.priority !== "low").length;
     return {
       followups: state.followups.map(toPublicFollowup),
-      inboxItems: state.inboxItems.map((item) => ({ ...item })),
+      inboxItems: [...state.inboxItems].sort(compareInboxItems).map((item) => ({ ...item })),
       connection: { ...this.connection },
       counts: {
         activeFollowups: state.followups.filter((item) => item.status === "active").length,
@@ -879,7 +890,7 @@ export class FeishuFollowupService {
     return this.store
       .snapshot()
       .inboxItems.filter((item) => status === "all" || item.status === status)
-      .sort((a, b) => b.seenAt - a.seenAt);
+      .sort(compareInboxItems);
   }
 
   async markInboxItem(
