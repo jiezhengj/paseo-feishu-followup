@@ -668,6 +668,20 @@ export class FeishuFollowupService {
     }
     if (groups.size === 0) return 0;
 
+    // Baseline = the dispatched messages plus everything older in the same
+    // conversation. Without the history half, the first poll treats every
+    // existing message as a fresh reply and dumps days of backlog at once.
+    const client = this.clientFor(await this.settings());
+    const baselines = new Map<string, string[]>();
+    for (const [key, group] of groups) {
+      const [chatId = "", threadId = ""] = key.split("\u0000");
+      if (!chatId) continue;
+      baselines.set(
+        key,
+        await this.dispatchBaseline(client, chatId, threadId, group.map((item) => item.messageId)),
+      );
+    }
+
     const now = this.now();
     let created = 0;
     await this.store.update((draft) => {
@@ -676,7 +690,7 @@ export class FeishuFollowupService {
         const first = group[0];
         if (!first || !chatId) continue;
         const label = first.chatName || chatId;
-        const baseline = group.map((item) => item.messageId);
+        const baseline = baselines.get(key) ?? group.map((item) => item.messageId);
         const active = draft.followups.find(
           (item) =>
             item.status === "active" && item.chatId === chatId && item.threadId === threadId,
@@ -721,8 +735,37 @@ export class FeishuFollowupService {
     return created;
   }
 
-  async reopenFollowup(id: string): Promise<{ ok: boolean; message: string; state: PublicState }> {
-    const now = this.now();
+  /**
+   * Baseline ids for one dispatched conversation: the dispatched messages plus
+   * every message at or before the newest of them. History must already count as
+   * seen, otherwise the first poll reports the whole conversation as new replies.
+   * Any failure falls back to just the dispatched ids, which is the old behavior.
+   */
+  private async dispatchBaseline(
+    client: LarkClient,
+    chatId: string,
+    threadId: string,
+    dispatched: readonly string[],
+  ): Promise<string[]> {
+    try {
+      const history = threadId
+        ? await client.listThreadMessages({ threadId, chatId, pageSize: 50, order: "desc" })
+        : await client.listChatMessages({ chatId, pageSize: 50, order: "desc" });
+      const ids = history
+        .filter((message) => (threadId ? message.threadId === threadId : true))
+        .map((message) => message.messageId);
+      if (ids.length === 0) return [...dispatched];
+      // Newest first, so the anchor's index marks where history begins.
+      const anchors = dispatched.map((id) => ids.indexOf(id)).filter((index) => index >= 0);
+      const fromAnchor = anchors.length === 0 ? [] : ids.slice(Math.min(...anchors));
+      return [...new Set([...fromAnchor, ...dispatched])];
+    } catch (error) {
+      this.log(`建立跟进基线失败：${chatId}`, error);
+      return [...dispatched];
+    }
+  }
+
+  async reopenFollowup(id: string): Promise<{ ok: boolean; message: string; state: PublicState }> {    const now = this.now();
     let found = false;
     await this.store.update((draft) => {
       const target = draft.followups.find((item) => item.id === id);

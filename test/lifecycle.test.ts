@@ -36,7 +36,10 @@ function inboxItem(overrides: Partial<InboxItem> = {}): InboxItem {
   };
 }
 
-async function serviceFixture(): Promise<{
+async function serviceFixture(
+  history: Record<string, string[]> = {},
+  failHistory = false,
+): Promise<{
   service: FeishuFollowupService;
   store: FeishuStore;
   wakes: Array<{ agentId: string; text: string }>;
@@ -60,13 +63,35 @@ async function serviceFixture(): Promise<{
       }) as unknown as PaseoApiLike,
     log: () => undefined,
     now: () => NOW,
+    createClient: historyClient(history, failHistory),
   });
   await service.load();
   return { service, store: service.store, wakes, cleanup };
 }
 
+/** Fake lark client: returns the newest-first history configured for a chat or topic. */
+function historyClient(
+  history: Record<string, string[]>,
+  fail = false,
+): (() => LarkClient) | undefined {
+  return () =>
+    ({
+      listChatMessages: async ({ chatId }: { chatId: string }) => {
+        if (fail) throw new Error("lark-cli failed");
+        return (history[chatId] ?? []).map((messageId) => ({ messageId, threadId: "", chatId }));
+      },
+      listThreadMessages: async ({ threadId }: { threadId: string }) => {
+        if (fail) throw new Error("lark-cli failed");
+        return (history[threadId] ?? []).map((messageId) => ({ messageId, threadId }));
+      },
+    }) as unknown as LarkClient;
+}
+
 test("dispatch with alsoFollowup creates one follow-up for the target", async () => {
-  const { service, store, cleanup } = await serviceFixture();
+  const { service, store, cleanup } = await serviceFixture({
+    oc_1: ["om_newer", "om_a", "om_older"],
+    omt_1: ["om_b"],
+  });
   try {
     await store.update((draft) => {
       draft.inboxItems.push(
@@ -81,10 +106,44 @@ test("dispatch with alsoFollowup creates one follow-up for the target", async ()
     assert.ok(followups.every((item) => item.status === "active" && item.targetAgentId === "agent-new"));
     const p2p = followups.find((item) => item.chatId === "oc_1");
     const group = followups.find((item) => item.chatType === "group");
-    assert.deepEqual(p2p?.baselineMessageIds, ["om_a"]);
+    // The older history is already seen, otherwise the first poll would dump it all.
+    assert.deepEqual(p2p?.baselineMessageIds, ["om_a", "om_older"]);
     assert.equal(p2p?.threadId, "");
     assert.equal(group?.threadId, "omt_1");
     assert.match(result.message, /建立 2 条后续跟进/);
+  } finally {
+    service.stop();
+    await cleanup();
+  }
+});
+
+test("dispatch still creates the follow-up when the history cannot be read", async () => {
+  const { service, store, cleanup } = await serviceFixture({}, true);
+  try {
+    await store.update((draft) => {
+      draft.inboxItems.push(inboxItem({ messageId: "om_a" }));
+    });
+    const result = await service.dispatchToAgent(["om_a"], "agent-new", true);
+    assert.equal(result.ok, true);
+    const [followup] = store.snapshot().followups;
+    assert.deepEqual(followup?.baselineMessageIds, ["om_a"]);
+    assert.equal(followup?.status, "active");
+  } finally {
+    service.stop();
+    await cleanup();
+  }
+});
+
+test("an unknown anchor falls back to the dispatched ids", async () => {
+  const { service, store, cleanup } = await serviceFixture({ oc_1: ["om_x", "om_y"] });
+  try {
+    await store.update((draft) => {
+      draft.inboxItems.push(inboxItem({ messageId: "om_a" }));
+    });
+    await service.dispatchToAgent(["om_a"], "agent-new", true);
+    const [followup] = store.snapshot().followups;
+    // The page never showed the dispatched message, so its position is unknown: stay conservative.
+    assert.deepEqual(followup?.baselineMessageIds, ["om_a"]);
   } finally {
     service.stop();
     await cleanup();

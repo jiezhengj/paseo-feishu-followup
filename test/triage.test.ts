@@ -7,6 +7,7 @@ import {
   toTriageProvider,
 } from "../server/service.ts";
 import type { PaseoApiLike } from "../server/agent-waker.ts";
+import type { LarkClient } from "../server/lark-client.ts";
 import { settings, tempDir } from "./helpers.ts";
 
 const NOW = Date.UTC(2026, 0, 5, 3, 0, 0);
@@ -70,6 +71,12 @@ function fakeApi(calls: CreateCall[], wakes: string[], options: FakeApiOptions =
   } as unknown as PaseoApiLike;
 }
 
+/** Dispatch baselines read the conversation history; tests must never run lark-cli. */
+const offlineClient = {
+  listChatMessages: async () => [],
+  listThreadMessages: async () => [],
+} as unknown as LarkClient;
+
 async function buildService(
   overrides: Partial<Parameters<typeof settings>[0]> = {},
   apiOptions: FakeApiOptions = {},
@@ -88,6 +95,7 @@ async function buildService(
     getPaseo: () => fakeApi(calls, wakes, apiOptions),
     log: () => undefined,
     now: () => NOW,
+    createClient: () => offlineClient,
   });
   await service.load();
   await service.store.update((draft) => {
