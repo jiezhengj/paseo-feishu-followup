@@ -27,6 +27,7 @@ import { detectOutboundSends } from "./server/send-detector.ts";
 import type { OutboundSend } from "./server/send-detector.ts";
 import { FeishuFollowupService } from "./server/service.ts";
 import { resolveStateFile } from "./server/store.ts";
+import { pageCutTurnStart, selectTurnEntries } from "./server/turn-entries.ts";
 
 /** The parts of a tool-call detail the send detector can read. */
 interface ToolCallDetailLike {
@@ -220,6 +221,9 @@ export default function contribute(server: PluginServerContext) {
     return null;
   };
 
+  /** Tail sizes tried when reading the turn that just finished back. */
+  const AUTO_FOLLOW_PAGE_LIMITS: readonly number[] = [50, 200];
+
   /**
    * After each turn, look at the shell commands the agent ran. A real lark-cli
    * send attaches a follow-up to the session that sent it, so the colleague's
@@ -232,15 +236,34 @@ export default function contribute(server: PluginServerContext) {
       const values: FeishuSettingsValues = await readSettings();
       if (!values.followupEnabled || !values.autoFollowAfterSend) return;
 
-      const page = await context.paseo.agents.ref(payload.agent.id).timeline.refetch({
+      // `wholeTurns` only reaches the daemon when the plugin's client already
+      // holds the server's feature flags; without them it is dropped without a
+      // word, so a `limit: 1` page is the last row alone (`assistant_message`)
+      // and the turn's commands are never seen. Read a wide slice instead, and
+      // widen it again if the page cut the turn's beginning off.
+      let limit: number = AUTO_FOLLOW_PAGE_LIMITS[0];
+      let page = await context.paseo.agents.ref(payload.agent.id).timeline.refetch({
         direction: "tail",
-        limit: 1,
+        limit,
         wholeTurns: true,
       });
-      const entries = payload.turnId === null
-        ? page.entries
-        : page.entries.filter((entry) => entry.turnId === payload.turnId);
-      if (entries.length === 0) return;
+      let pageEntries = page.entries.length;
+      let entries = selectTurnEntries(page.entries, payload.turnId);
+      for (const wider of AUTO_FOLLOW_PAGE_LIMITS.slice(1)) {
+        if (!pageCutTurnStart(page.entries, entries, limit)) break;
+        limit = wider;
+        page = await context.paseo.agents.ref(payload.agent.id).timeline.refetch({
+          direction: "tail",
+          limit,
+          wholeTurns: true,
+        });
+        pageEntries = page.entries.length;
+        entries = selectTurnEntries(page.entries, payload.turnId);
+      }
+      if (entries.length === 0) {
+        log(`本轮时间线里没有 turn=${String(payload.turnId)} 的记录（读到 ${pageEntries} 条），跳过自动跟进`);
+        return;
+      }
 
       const client = createLarkClient({ cliPath: values.larkCliPath, profile: values.larkProfile });
       for (const entry of entries) {
@@ -250,7 +273,12 @@ export default function contribute(server: PluginServerContext) {
           // A bot-identity send is not the user speaking; do not follow it.
           if (send.asIdentity === "bot") continue;
           const target = await resolveSendTarget(client, send);
-          if (!target) continue;
+          if (!target) {
+            log(
+              `识别到外发飞书消息，但找不到它落在哪个聊天：会话 ${send.chatId || "(空)"} / 用户 ${send.userId || "(空)"} / 消息 ${send.sentMessageIds.join(",") || send.messageId || "(空)"}`,
+            );
+            continue;
+          }
           log(`识别到外发飞书消息：${target.chatId}`);
           const result = await service.autoWatch({
             chatId: target.chatId,
