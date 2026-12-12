@@ -154,6 +154,8 @@ export const agentTargetSchema = z.object({
 export const agentTargetsSchema = z.object({
   targets: z.array(agentTargetSchema),
   warnings: z.array(z.string()),
+  /** How many sessions the daemon reports in total, so the UI can say "showing N of M". */
+  total: z.number().int().nonnegative(),
 });
 
 export type PublicAgentTarget = z.infer<typeof agentTargetSchema>;
@@ -290,7 +292,8 @@ export const listTriageOptions = defineRpc({
 export const listAgentTargets = defineRpc({
   name: "feishu-followup.list-agent-targets",
   input: z.object({
-    limit: z.number().int().min(1).max(500).default(300),
+    // The daemon caps fetch_agents pages at 200; asking for more is a protocol error.
+    limit: z.number().int().min(1).max(200).default(200),
   }),
   output: agentTargetsSchema,
 });

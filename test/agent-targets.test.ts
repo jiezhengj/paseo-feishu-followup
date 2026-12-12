@@ -51,7 +51,12 @@ function fakeApi(
         return {
           requestId: "r1",
           entries: typeof entries === "function" ? entries() : entries,
-          pageInfo: { nextCursor: null, prevCursor: null, hasMore: false },
+          pageInfo: {
+            nextCursor: null,
+            prevCursor: null,
+            hasMore: false,
+            totalCount: (typeof entries === "function" ? 0 : entries.length) || 1,
+          },
         };
       },
     },
@@ -123,9 +128,10 @@ test("list-agent-targets asks for every session, closed ones included", async ()
       ["running-1", "idle-1", "closed-1"],
     );
     assert.deepEqual(result.warnings, []);
+    assert.equal(result.total, 6);
     assert.deepEqual(calls[0]?.filter, { includeArchived: false, includeBackground: false });
     assert.deepEqual(calls[0]?.sort, [{ key: "updated_at", direction: "desc" }]);
-    assert.equal(calls[0]?.limit, 300);
+    assert.equal(calls[0]?.limit, 200);
   } finally {
     await cleanup();
   }
@@ -140,7 +146,7 @@ test("list-agent-targets honours and clamps the requested limit", async () => {
     await service.listAgentTargets(0);
     assert.deepEqual(
       calls.map((call) => call.limit),
-      [40, 500, 1],
+      [40, 200, 1],
     );
   } finally {
     await cleanup();
@@ -152,6 +158,7 @@ test("list-agent-targets degrades instead of throwing", async () => {
   try {
     const result = await offline.service.listAgentTargets();
     assert.deepEqual(result.targets, []);
+    assert.equal(result.total, 0);
     assert.equal(result.warnings.length, 1);
   } finally {
     await offline.cleanup();

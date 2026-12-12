@@ -1419,6 +1419,7 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
             <AgentTargetPicker
               theme={theme}
               targets={agentTargets.targets}
+              total={agentTargets.total}
               loading={agentTargets.loading}
               warnings={agentTargets.warnings}
               selectedId={bindingAgentId}
@@ -1503,6 +1504,7 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
             <AgentTargetPicker
               theme={theme}
               targets={agentTargets.targets}
+              total={agentTargets.total}
               loading={agentTargets.loading}
               warnings={agentTargets.warnings}
               onSelect={(agentId) => {
@@ -1747,6 +1749,7 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
               <AgentTargetPicker
                 theme={theme}
                 targets={agentTargets.targets}
+              total={agentTargets.total}
                 loading={agentTargets.loading}
                 warnings={agentTargets.warnings}
                 selectedId={triageMode === "agent" ? triageAgentId : ""}

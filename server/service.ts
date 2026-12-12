@@ -120,6 +120,9 @@ export function toTriageProfile(entry: unknown): PublicTriageProfile | null {
   };
 }
 
+/** The daemon rejects fetch_agents pages larger than this. */
+const AGENT_TARGET_PAGE_LIMIT = 200;
+
 /** Normalizes one agent list entry into a pickable dispatch target. */
 export function toAgentTarget(entry: unknown): PublicAgentTarget | null {
   if (!entry || typeof entry !== "object") return null;
@@ -1065,16 +1068,16 @@ export class FeishuFollowupService {
    * The plugin's own agent snapshot is not used because it can be narrower than
    * the daemon's list.
    */
-  async listAgentTargets(limit = 300): Promise<AgentTargets> {
+  async listAgentTargets(limit = AGENT_TARGET_PAGE_LIMIT): Promise<AgentTargets> {
     const api = this.getPaseo();
     if (!api) {
-      return { targets: [], warnings: ["Paseo 会话未连接，暂时读不到会话列表"] };
+      return { targets: [], warnings: ["Paseo 会话未连接，暂时读不到会话列表"], total: 0 };
     }
     try {
       const result = await api.agents.list({
         filter: { includeArchived: false, includeBackground: false },
         sort: [{ key: "updated_at", direction: "desc" }],
-        page: { limit: Math.min(Math.max(Math.trunc(limit), 1), 500) },
+        page: { limit: Math.min(Math.max(Math.trunc(limit), 1), AGENT_TARGET_PAGE_LIMIT) },
       });
       const entries = Array.isArray(result?.entries) ? result.entries : [];
       const targets: PublicAgentTarget[] = [];
@@ -1082,10 +1085,12 @@ export class FeishuFollowupService {
         const target = toAgentTarget(entry);
         if (target) targets.push(target);
       }
-      return { targets, warnings: [] };
+      const reported = Number((result?.pageInfo as { totalCount?: unknown } | undefined)?.totalCount);
+      const total = Number.isFinite(reported) && reported > 0 ? reported : targets.length;
+      return { targets, warnings: [], total };
     } catch (error) {
       this.log("读取 Paseo 会话列表失败", error);
-      return { targets: [], warnings: ["读取 Paseo 会话列表失败"] };
+      return { targets: [], warnings: ["读取 Paseo 会话列表失败"], total: 0 };
     }
   }
 

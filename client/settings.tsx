@@ -830,7 +830,7 @@ function Form({
                   theme={theme}
                   query={targetSearch.query}
                   onChange={targetSearch.setQuery}
-                  total={agentTargets.targets.length}
+                  total={agentTargets.total}
                 />
                 {binderAgents.length === 0 ? (
                   <SettingsRow label="没有匹配的会话" hint="换个关键词，或先在 Paseo 里创建一个会话" />
@@ -867,7 +867,7 @@ function Form({
               theme={theme}
               query={targetSearch.query}
               onChange={targetSearch.setQuery}
-              total={agentTargets.targets.length}
+              total={agentTargets.total}
             />
             {binderAgents.length === 0 ? (
               <SettingsRow label="没有匹配的会话" hint="换个关键词，或先在 Paseo 里创建一个会话" />

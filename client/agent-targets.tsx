@@ -10,6 +10,8 @@ import { shortId } from "./format.ts";
 export interface AgentTargetsState {
   targets: PublicAgentTarget[];
   warnings: string[];
+  /** Total sessions the daemon reports, which can exceed the page we fetched. */
+  total: number;
   loading: boolean;
 }
 
@@ -27,11 +29,12 @@ const STATUS_LABELS: Record<string, string> = {
  * has loaded, which is why a long-lived Paseo with a lot of finished sessions
  * showed almost nothing to pick.
  */
-export function useAgentTargets(limit = 300): AgentTargetsState {
+export function useAgentTargets(limit = 200): AgentTargetsState {
   const rpc = useRpc(listAgentTargets);
   const [state, setState] = useState<AgentTargetsState>({
     targets: [],
     warnings: [],
+    total: 0,
     loading: true,
   });
 
@@ -41,11 +44,16 @@ export function useAgentTargets(limit = 300): AgentTargetsState {
     void rpc({ limit })
       .then((result) => {
         if (!alive) return;
-        setState({ targets: result.targets, warnings: result.warnings, loading: false });
+        setState({
+          targets: result.targets,
+          warnings: result.warnings,
+          total: result.total,
+          loading: false,
+        });
       })
       .catch(() => {
         if (!alive) return;
-        setState({ targets: [], warnings: ["读取会话列表失败"], loading: false });
+        setState({ targets: [], warnings: ["读取会话列表失败"], total: 0, loading: false });
       });
     return () => {
       alive = false;
@@ -127,9 +135,11 @@ export function AgentTargetPicker({
   onSelect,
   emptyText = "没有可派发的会话",
   maxRows = 60,
+  total,
 }: {
   theme: PluginTheme;
   targets: readonly PublicAgentTarget[];
+  total?: number;
   loading?: boolean;
   warnings?: readonly string[];
   selectedId?: string;
@@ -142,7 +152,12 @@ export function AgentTargetPicker({
 
   return (
     <View style={{ gap: 8 }}>
-      <TargetSearchField theme={theme} query={query} onChange={setQuery} total={targets.length} />
+      <TargetSearchField
+        theme={theme}
+        query={query}
+        onChange={setQuery}
+        total={total ?? targets.length}
+      />
       {warnings.map((warning) => (
         <Text key={warning} style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
           {warning}
