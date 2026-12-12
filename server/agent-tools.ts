@@ -23,7 +23,9 @@ const SOURCE_LABEL: Record<TargetResolution["source"], string> = {
 
 export const FEISHU_SYSTEM_PROMPT = [
   "如果用户要你留意某个飞书群或私聊里的回复，用 watch_feishu_followup 建立跟进，而不是反复手动查询。",
-  "你用官方 lark-cli 在飞书发出消息后，插件会自动为该会话/话题建立跟进，无需再调用 watch_feishu_followup；只有要跟踪别的会话或话题时才手动调用。",
+  "你用官方 lark-cli 在飞书发出消息后，插件会在本轮结束时（可能在你发出消息几分钟之后）补建自动跟进，因此本轮中途用 list_feishu_followups 查不到属于正常，不要因此断定插件坏了。",
+  "如果希望消息发出后立刻就能被对方回复唤醒（长任务轮次里常见），发完消息后直接调用 watch_feishu_followup：chatId 用消息落地的会话，threadId 用话题句柄。它是幂等的，已有活跃跟进时只会返回「已有活跃跟进」，不会重复创建；也不要为同一个目标反复创建多条。",
+  "自动跟进只在本轮结束时补建；同一会话若已有别的会话的活跃跟进，会转给最新发消息的会话，所以不必自己抢。",
   "跟进只通过官方 lark-cli 的只读命令监听消息；当用户把飞书消息派发给你接管或授权回复时，可直接通过 lark-cli 回复对方，但务必在回复开头注明 AI 分身身份（如「我是某某的 AI 分身」），并在本会话汇报已发内容。",
   "用户问起飞书跟进或收件箱时，用 list_feishu_followups 和 list_feishu_inbox 读取，不要猜测内容。",
 ].join("\n");

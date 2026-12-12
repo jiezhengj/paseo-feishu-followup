@@ -2,10 +2,20 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { detectOutboundSends } from "../server/send-detector.ts";
 
+/** Real open_message_ids: `om_` plus 30+ characters, as lark-cli returns them. */
+const SENT = "om_x100b7ee37419e4a8b4bdf792a397575";
+const SENT2 = "om_x100b7ee37419e4a8b4bdf792a397576";
+const EQ = "om_x100b7ee37419e4a8b4bdf792a397577";
+const REPLY = "om_x100b7ee37419e4a8b4bdf792a397578";
+const BOT = "om_x100b7ee37419e4a8b4bdf792a397579";
+const FIRST = "om_x100b7ee37419e4a8b4bdf792a39757a";
+const SECOND = "om_x100b7ee37419e4a8b4bdf792a39757b";
+const SAME = "om_x100b7ee37419e4a8b4bdf792a39757c";
+
 test("detects a plain --chat-id send and reads the sent message id", () => {
   const sends = detectOutboundSends(
     'lark-cli --profile demo --as user im +messages-send --chat-id oc_1 --text "你好"',
-    '{"ok":true,"data":{"message_id":"om_sent1"}}',
+    `{"ok":true,"data":{"message_id":"${SENT}"}}`,
   );
 
   assert.equal(sends.length, 1);
@@ -15,7 +25,7 @@ test("detects a plain --chat-id send and reads the sent message id", () => {
     userId: "",
     messageId: "",
     replyInThread: false,
-    sentMessageIds: ["om_sent1"],
+    sentMessageIds: [SENT],
     asIdentity: "user",
   });
 });
@@ -23,20 +33,20 @@ test("detects a plain --chat-id send and reads the sent message id", () => {
 test("detects a private send by --user-id", () => {
   const sends = detectOutboundSends(
     "lark-cli im +messages-send --user-id ou_peer --text 收到",
-    "om_sent2",
+    SENT2,
   );
 
   assert.equal(sends.length, 1);
   assert.equal(sends[0]?.userId, "ou_peer");
   assert.equal(sends[0]?.chatId, "");
   assert.equal(sends[0]?.asIdentity, "");
-  assert.deepEqual(sends[0]?.sentMessageIds, ["om_sent2"]);
+  assert.deepEqual(sends[0]?.sentMessageIds, [SENT2]);
 });
 
 test("supports --flag=value and quoted values with spaces", () => {
   const sends = detectOutboundSends(
     'lark-cli im +messages-send --chat-id=oc_2 "--text=hello lark-cli world"',
-    "om_eq",
+    EQ,
   );
 
   assert.equal(sends.length, 1);
@@ -46,7 +56,7 @@ test("supports --flag=value and quoted values with spaces", () => {
 test("detects a threaded reply", () => {
   const sends = detectOutboundSends(
     'lark-cli im +messages-reply --message-id om_parent --reply-in-thread --text "跟进一下"',
-    "om_reply",
+    REPLY,
   );
 
   assert.equal(sends.length, 1);
@@ -67,7 +77,7 @@ test("ignores a dry-run that never sent anything", () => {
 test("keeps a bot-identity send so the caller can skip it", () => {
   const sends = detectOutboundSends(
     "lark-cli --as bot im +messages-send --chat-id oc_1 --text hi",
-    "om_bot",
+    BOT,
   );
 
   assert.equal(sends.length, 1);
@@ -89,21 +99,53 @@ test("ignores commands that are not lark-cli sends", () => {
 test("handles several sends on one command line", () => {
   const sends = detectOutboundSends(
     "lark-cli im +messages-send --chat-id oc_1 --text a && lark-cli im +messages-send --user-id ou_1 --text b",
-    '{"a":"om_first"}\n{"b":"om_second"}',
+    `{"a":"${FIRST}"}\n{"b":"${SECOND}"}`,
   );
 
   assert.equal(sends.length, 2);
   assert.equal(sends[0]?.chatId, "oc_1");
   assert.equal(sends[1]?.userId, "ou_1");
-  assert.deepEqual(sends[0]?.sentMessageIds, ["om_first"]);
-  assert.deepEqual(sends[1]?.sentMessageIds, ["om_second"]);
+  assert.deepEqual(sends[0]?.sentMessageIds, [FIRST]);
+  assert.deepEqual(sends[1]?.sentMessageIds, [SECOND]);
 });
 
 test("deduplicates extracted message ids", () => {
   const sends = detectOutboundSends(
     "lark-cli im +messages-send --chat-id oc_1 --text hi",
-    "om_same om_same",
+    `${SAME} ${SAME}`,
   );
 
-  assert.deepEqual(sends[0]?.sentMessageIds, ["om_same"]);
+  assert.deepEqual(sends[0]?.sentMessageIds, [SAME]);
+});
+
+test("ignores message id placeholders quoted in the body", () => {
+  const body = "示例 id 是 om_xxx，脱敏后是 om_da5****************dfe";
+  const sends = detectOutboundSends(
+    `lark-cli im +messages-send --chat-id oc_1 --text "${body}"`,
+    JSON.stringify({ ok: true, data: { content: body } }),
+  );
+
+  assert.equal(sends.length, 1);
+  assert.deepEqual(sends[0]?.sentMessageIds, []);
+});
+
+test("never reads an id out of the body, even a well-formed one", () => {
+  const body = `参考这条消息 ${SENT}`;
+  const sends = detectOutboundSends(
+    `lark-cli im +messages-send --chat-id oc_1 --text "${body}"`,
+    JSON.stringify({ ok: true, data: { content: body } }),
+  );
+
+  assert.equal(sends.length, 1);
+  assert.deepEqual(sends[0]?.sentMessageIds, []);
+});
+
+test("keeps the id the CLI actually returns next to a body quoting another", () => {
+  const sends = detectOutboundSends(
+    `lark-cli im +messages-send --chat-id oc_1 --text "参考 ${FIRST}"`,
+    `{"content":"参考 ${FIRST}","data":{"message_id":"${SECOND}"}}`,
+  );
+
+  assert.equal(sends.length, 1);
+  assert.deepEqual(sends[0]?.sentMessageIds, [SECOND]);
 });

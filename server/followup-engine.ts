@@ -118,6 +118,7 @@ export function buildReplyWakeText(
     `当前跟进目标：${followup.label}。等待的是这个对话围绕该目标的后续答复。`,
     preview + extra,
     "如需要继续回复，可直接通过官方 lark-cli 回复该对话（回复开头请注明 AI 分身身份，如「我是某某的 AI 分身」）并在本会话简短汇报；如对方回复已达成该目标或对话已自然收尾，向用户汇总后请调用 close_feishu_followup 结束本次跟进；如仍需继续等待后续答复，保持跟进开启即可。",
+    "提醒：自动跟进要等你这一轮结束才补建；发送后需要立刻被回复唤醒，就自己调用 watch_feishu_followup（幂等，不会重复建）。",
   ].join("\n\n");
 }
 

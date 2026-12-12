@@ -55,14 +55,15 @@ Only one active follow-up exists per conversation or per topic at a time. Regist
 
 ### Automatic follow-up
 
-After an agent sends a Feishu message with the official `lark-cli` in a session, the plugin creates a follow-up for that session automatically, targeting the Paseo session that made the send. The card is labelled Auto follow-up after send.
+After an agent sends a Feishu message with the official `lark-cli` in a session, the plugin creates a follow-up for that session automatically, targeting the Paseo session that made the send. The card is labelled Auto follow-up after send. It is created when the turn ends, so a few minutes can pass between the send and the follow-up: calling `watch_feishu_followup` right after sending makes it effective immediately (it is idempotent), which is worth doing when the reply needs to wake the session mid-turn. When a conversation already has an active follow-up owned by another session, the follow-up is handed over to the session that sent last instead of being skipped.
 
 - Auto follow-up after send: on by default. When off, a follow-up is only created when an agent calls `watch_feishu_followup` explicitly.
 - Also follow the whole group when sending in a group: off by default. It applies to ordinary groups only; when on, sending a message in a group follows the whole group chat.
 - Direct message: follows the whole direct conversation, named after the other person.
 - Topic group: always follows only the topic the message was sent in, preferring the root message id as the topic handle. Without a topic handle it skips the follow-up rather than falling back to following the whole group.
 - Ordinary group: no automatic follow-up by default; once Also follow the whole group when sending in a group is on, the whole group is followed. If the message clearly replies in a topic, only that topic is followed, regardless of that switch.
-- No second follow-up is created while one is active for the same conversation or topic, and follow-ups of other sessions are never taken over; ended or timed out follow-ups can be created again.
+- No second follow-up is created while one is active for the same conversation or topic and owned by the same session; a follow-up held by another session is taken over (closed and kept in the history, with a new one for the sender that inherits what the old record already knew, so the colleague's replies are neither lost nor pushed twice); ended or timed out follow-ups can be created again.
+- Closing or archiving the session that owns a follow-up releases it back to the history, so no follow-up is left on a session that can never be woken.
 - After a send is first recognised the conversation type and name are filled in, falling back to the details carried in the message when they cannot be read.
 
 ## Silencing a conversation

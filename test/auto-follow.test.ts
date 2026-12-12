@@ -177,8 +177,110 @@ test("autoWatch rebuilds once the previous follow-up is closed", async () => {
     await service.closeFollowup(first.id ?? "");
     const again = await service.autoWatch(autoInput());
     assert.equal(again.created, true);
-    assert.equal(service.store.snapshot().followups.length, 1);
-    assert.equal(service.store.snapshot().followups[0]?.status, "active");
+    // The closed record stays in the history; the new one is appended after it.
+    const followups = service.store.snapshot().followups;
+    assert.equal(followups.length, 2);
+    assert.equal(followups[0]?.id, first.id);
+    assert.equal(followups[0]?.status, "closed");
+    assert.equal(followups[1]?.status, "active");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("autoWatch hands the follow-up over to a different session", async () => {
+  const logs: string[] = [];
+  const { dir, cleanup } = await tempDir();
+  const service = new FeishuFollowupService({
+    stateFile: join(dir, "state.json"),
+    getSettings: async () => settings(),
+    getPaseo: () => noopPaseo(),
+    createClient: () => fakeClient({ chatMode: "p2p" }),
+    log: (message) => logs.push(message),
+    now: () => NOW,
+  });
+  await service.load();
+  await service.store.update((draft) => {
+    draft.meta.myOpenId = "ou_me";
+  });
+  try {
+    const first = await service.autoWatch(autoInput({ targetAgentId: "agent_a" }));
+    assert.equal(first.created, true);
+
+    const second = await service.autoWatch(autoInput({ targetAgentId: "agent_b" }));
+    assert.equal(second.created, true);
+    assert.equal(second.reason, "已从其他会话接管跟进");
+    assert.notEqual(second.id, first.id);
+
+    const followups = service.store.snapshot().followups;
+    assert.equal(followups.length, 2);
+    assert.equal(followups[0]?.targetAgentId, "agent_a");
+    assert.equal(followups[0]?.status, "closed");
+    assert.equal(followups[0]?.closedAt, NOW);
+    assert.equal(followups[1]?.targetAgentId, "agent_b");
+    assert.equal(followups[1]?.status, "active");
+    assert.ok(logs.some((line) => line.includes(`接管控件：oc_chat 从 agent_a 转到 agent_b`)));
+
+    // The new owner is the one that keeps it from here on.
+    const third = await service.autoWatch(autoInput({ targetAgentId: "agent_b" }));
+    assert.equal(third.created, false);
+    assert.equal(third.reason, "已有活跃跟进");
+    assert.equal(third.id, second.id);
+    assert.equal(service.store.snapshot().followups.length, 2);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a hand-over inherits what the previous owner already knew", async () => {
+  const client = fakeClient({
+    chatMode: "p2p",
+    messages: [
+      message({ messageId: "om_seed", threadId: "" }),
+      message({ messageId: "om_unread_reply", threadId: "" }),
+    ],
+  });
+  const { service, cleanup } = await buildService(client);
+  try {
+    const first = await service.autoWatch(autoInput({ targetAgentId: "agent_a" }));
+    // The first owner delivered one reply before the hand-over.
+    await service.store.update((draft) => {
+      const record = draft.followups.find((item) => item.id === first.id);
+      if (!record) return;
+      record.baselineMessageIds = ["om_seed"];
+      record.seenMessageIds = ["om_seed", "om_known_reply"];
+    });
+
+    const second = await service.autoWatch(autoInput({ targetAgentId: "agent_b" }));
+    assert.equal(second.created, true);
+    const taken = service.store.snapshot().followups.find((item) => item.id === second.id);
+    assert.deepEqual(taken?.baselineMessageIds.sort(), ["om_known_reply", "om_seed"].sort());
+    // The reply nobody had consumed yet is not swallowed: it is not accounted.
+    assert.equal(taken?.baselineMessageIds.includes("om_unread_reply"), false);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a cold record is not inherited, so old history is not replayed", async () => {
+  const { service, cleanup } = await buildService(
+    fakeClient({
+      chatMode: "p2p",
+      messages: [message({ messageId: "om_seed", threadId: "" }), message({ messageId: "om_fresh", threadId: "" })],
+    }),
+  );
+  try {
+    const first = await service.autoWatch(autoInput({ targetAgentId: "agent_a" }));
+    await service.store.update((draft) => {
+      const record = draft.followups.find((item) => item.id === first.id);
+      if (!record) return;
+      record.baselineMessageIds = ["om_ancient"];
+      record.updatedAt = NOW - 3 * 24 * 60 * 60 * 1000;
+    });
+
+    const second = await service.autoWatch(autoInput({ targetAgentId: "agent_b" }));
+    const taken = service.store.snapshot().followups.find((item) => item.id === second.id);
+    assert.deepEqual(taken?.baselineMessageIds.sort(), ["om_fresh", "om_seed"].sort());
   } finally {
     await cleanup();
   }
@@ -266,4 +368,28 @@ test("bot replies never wake a follow-up", () => {
     seen.map((entry) => entry.messageId),
     ["om_human"],
   );
+});
+
+test("closing the owning session releases its follow-ups", async () => {
+  const { service, cleanup } = await buildService(fakeClient({ chatMode: "p2p" }));
+  try {
+    const mine = await service.autoWatch(autoInput({ targetAgentId: "agent_a" }));
+    await service.store.update((draft) => {
+      const record = draft.followups.find((item) => item.id === mine.id);
+      if (record) record.chatId = "oc_other";
+    });
+    const other = await service.autoWatch(autoInput({ targetAgentId: "agent_b", chatId: "oc_chat" }));
+    assert.equal(other.created, true);
+
+    assert.equal(await service.releaseFollowupsOfAgent("agent_b"), 1);
+    const released = service.store.snapshot().followups.find((item) => item.id === other.id);
+    assert.equal(released?.status, "closed");
+    assert.equal(released?.closedAt, NOW);
+    // Another session's record is untouched.
+    assert.equal(service.store.snapshot().followups.find((item) => item.id === mine.id)?.status, "active");
+    // Releasing twice is harmless.
+    assert.equal(await service.releaseFollowupsOfAgent("agent_b"), 0);
+  } finally {
+    await cleanup();
+  }
 });

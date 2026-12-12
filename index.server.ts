@@ -273,12 +273,15 @@ export default function contribute(server: PluginServerContext) {
       }
 
       const client = createLarkClient({ cliPath: values.larkCliPath, profile: values.larkProfile });
+      let sends = 0;
+      let created = 0;
       for (const entry of entries) {
         const item = entry.item;
         if (item.type !== "tool_call") continue;
         for (const send of sendsFromDetail(item.detail)) {
           // A bot-identity send is not the user speaking; do not follow it.
           if (send.asIdentity === "bot") continue;
+          sends += 1;
           const target = await resolveSendTarget(client, send);
           if (!target) {
             log(
@@ -296,11 +299,33 @@ export default function contribute(server: PluginServerContext) {
             autoFollowGroupChat: values.autoFollowGroupChat,
             settings: values,
           });
+          if (result.created) created += 1;
           log(`自动跟进结果：${result.created ? `已建立 ${result.id ?? ""}` : `跳过（${result.reason}）`} · ${target.chatId}`);
         }
       }
+      // One summary per hook run, so a missed follow-up can be traced without
+      // guessing whether the hook ran at all.
+      log(
+        `自动跟进：turn=${String(payload.turnId)} 条目 ${entries.length}/${pageEntries} 命中 ${sends} 条发送，建立 ${created} 条`,
+      );
     } catch (error) {
       log("自动跟进检查失败", error);
+    }
+  });
+
+  server.addHook("agent.close.after", async (payload) => {
+    try {
+      await service.releaseFollowupsOfAgent(payload.agent.id);
+    } catch (error) {
+      log("释放已关闭会话的跟进失败", error);
+    }
+  });
+
+  server.addHook("agent.archive.after", async (payload) => {
+    try {
+      await service.releaseFollowupsOfAgent(payload.agent.id);
+    } catch (error) {
+      log("释放已归档会话的跟进失败", error);
     }
   });
 

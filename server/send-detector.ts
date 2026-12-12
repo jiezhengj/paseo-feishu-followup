@@ -31,6 +31,16 @@ const BOOLEAN_FLAGS = new Set([
   "--download-resources",
 ]);
 
+/**
+ * Flags whose value is message body text. A body may quote example ids such as
+ * `om_xxx` or `om_da5****************dfe`; those are never real messages, so
+ * body values are removed from the output before any id is read from it.
+ */
+const BODY_FLAGS = new Set(["--text", "--markdown", "--post", "--content"]);
+
+/** A real open_message_id: `om_` plus 20 or more hex-ish characters, no `*`. */
+const MESSAGE_ID_PATTERN = /^om_[0-9a-z]{20,}$/i;
+
 const SEND_COMMANDS: Record<string, "send" | "reply"> = {
   "+messages-send": "send",
   "+messages-reply": "reply",
@@ -133,7 +143,13 @@ function parseFlags(tokens: readonly string[]): Map<string, string> {
   return flags;
 }
 
-function parseSegment(tokens: readonly string[]): Omit<OutboundSend, "sentMessageIds"> | null {
+interface ParsedSegment {
+  send: Omit<OutboundSend, "sentMessageIds">;
+  /** Values of body flags, never a source of message ids. */
+  bodyValues: string[];
+}
+
+function parseSegment(tokens: readonly string[]): ParsedSegment | null {
   const start = tokens.findIndex((token) => baseName(token) === "lark-cli");
   if (start < 0) return null;
 
@@ -153,20 +169,44 @@ function parseSegment(tokens: readonly string[]): Omit<OutboundSend, "sentMessag
   if (flags.has("--dry-run")) return null;
 
   const identity = (flags.get("--as") ?? "").trim().toLowerCase();
+  const bodyValues: string[] = [];
+  for (const [flag, value] of flags) {
+    if (!BODY_FLAGS.has(flag)) continue;
+    const trimmed = value.trim();
+    if (trimmed.length >= 4) bodyValues.push(trimmed);
+  }
   return {
-    kind,
-    chatId: (flags.get("--chat-id") ?? "").trim(),
-    userId: (flags.get("--user-id") ?? "").trim(),
-    messageId: (flags.get("--message-id") ?? "").trim(),
-    replyInThread: flags.has("--reply-in-thread"),
-    asIdentity: identity === "bot" ? "bot" : identity === "user" ? "user" : "",
+    send: {
+      kind,
+      chatId: (flags.get("--chat-id") ?? "").trim(),
+      userId: (flags.get("--user-id") ?? "").trim(),
+      messageId: (flags.get("--message-id") ?? "").trim(),
+      replyInThread: flags.has("--reply-in-thread"),
+      asIdentity: identity === "bot" ? "bot" : identity === "user" ? "user" : "",
+    },
+    bodyValues,
   };
 }
 
-/** Every distinct `om_` message id in the CLI output, in order of appearance. */
+/** Drops quoted message bodies so an example id inside one is never read as a send. */
+function withoutBodyValues(output: string, bodyValues: readonly string[]): string {
+  let text = output;
+  for (const value of bodyValues) {
+    if (!text.includes(value)) continue;
+    text = text.split(value).join(" ");
+  }
+  return text;
+}
+
+/**
+ * Every distinct real message id in the CLI output, in order of appearance.
+ * Placeholders (`om_xxx`, masked ids with `*`) and anything shorter than a real
+ * open_message_id are ignored.
+ */
 export function extractSentMessageIds(output: string): string[] {
   const matches = output.match(/om_[A-Za-z0-9_]+/g) ?? [];
-  return [...new Set(matches)];
+  const real = matches.filter((id) => MESSAGE_ID_PATTERN.test(id));
+  return [...new Set(real)];
 }
 
 /**
@@ -181,10 +221,17 @@ function idsFor(ids: readonly string[], index: number, count: number): string[] 
 }
 
 export function detectOutboundSends(command: string, output: string): OutboundSend[] {
-  const sends = splitCommand(command)
+  const segments = splitCommand(command)
     .map(parseSegment)
-    .filter((entry): entry is Omit<OutboundSend, "sentMessageIds"> => entry !== null);
-  if (sends.length === 0) return [];
-  const ids = extractSentMessageIds(output);
+    .filter((entry): entry is ParsedSegment => entry !== null);
+  if (segments.length === 0) return [];
+  const sends = segments.map((entry) => entry.send);
+  // Ids come from the CLI output only; a body value echoed into it is dropped.
+  const ids = extractSentMessageIds(
+    withoutBodyValues(
+      output,
+      segments.flatMap((entry) => entry.bodyValues),
+    ),
+  );
   return sends.map((send, index) => ({ ...send, sentMessageIds: idsFor(ids, index, sends.length) }));
 }

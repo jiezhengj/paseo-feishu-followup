@@ -124,6 +124,13 @@ export function toTriageProfile(entry: unknown): PublicTriageProfile | null {
 /** The daemon rejects fetch_agents pages larger than this. */
 const AGENT_TARGET_PAGE_LIMIT = 200;
 
+// A hand-over or a rebuild inherits what the previous record for the same
+// conversation already accounted for, so replies that arrived while it was
+// owned elsewhere still reach the session that owns it now. A record left
+// untouched for longer than this is treated as cold: inheriting it would
+// replay a long backlog as if it were new mail.
+const INHERIT_BASELINE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
 /** Upper bound on pages walked when collecting sessions, so one RPC stays cheap. */
 const AGENT_TARGET_MAX_PAGES = 6;
 
@@ -591,9 +598,10 @@ export class FeishuFollowupService {
     const messages = threadId
       ? await client.listThreadMessages({ threadId, chatId, pageSize: 50, order: "desc" })
       : await client.listChatMessages({ chatId, pageSize: 50, order: "desc" });
-    const baseline = messages
+    const freshIds = messages
       .filter((message) => (threadId ? message.threadId === threadId : true))
       .map((message) => message.messageId);
+    const baseline = this.inheritedBaseline(chatId, threadId, this.now()) ?? freshIds;
     const first = messages.find((message) => message.chatId === chatId);
 
     // lark-cli's message listings omit chat_type and chat_name, so ask the chat
@@ -646,11 +654,33 @@ export class FeishuFollowupService {
     };
 
     await this.store.update((draft) => {
-      draft.followups = [...draft.followups.filter((item) => item.chatId !== chatId || item.threadId !== threadId), followup];
+      // Same conversation, same topic: the previous record is closed and kept,
+      // never dropped, so the hand-over stays auditable in the history.
+      for (const item of draft.followups) {
+        if (item.chatId !== chatId || item.threadId !== threadId) continue;
+        if (item.status !== "active") continue;
+        item.status = "closed";
+        item.closedAt = now;
+        item.updatedAt = now;
+      }
+      draft.followups = [...draft.followups, followup];
       draft.seenMessageIds = [...new Set([...draft.seenMessageIds, ...baseline])].slice(-3000);
     });
     await this.followups.sync();
     return { followup, state: await this.state() };
+  }
+
+  // What the newest record for this very conversation already knew about: its
+  // baseline plus everything it delivered. Empty when there is no such record,
+  // or when it is too old to be worth carrying forward.
+  private inheritedBaseline(chatId: string, threadId: string, now: number): string[] | null {
+    const previous = this.store
+      .snapshot()
+      .followups.filter((item) => item.chatId === chatId && item.threadId === threadId)
+      .sort((left, right) => right.updatedAt - left.updatedAt)[0];
+    if (!previous) return null;
+    if (now - previous.updatedAt > INHERIT_BASELINE_WINDOW_MS) return null;
+    return [...new Set([...previous.baselineMessageIds, ...previous.seenMessageIds])];
   }
 
   async autoWatch(input: AutoWatchInput): Promise<{ created: boolean; reason: string; id?: string }> {
@@ -687,14 +717,20 @@ export class FeishuFollowupService {
     if (decision.scope === "chat" && chatMode === "p2p" && (await this.isBotDirectChat(client, chatId))) {
       return { created: false, reason: "私聊对方是机器人，不建立跟进" };
     }
-    // Never rebuild over a live follow-up, whoever created it: it already
-    // carries its own baseline and its own target session.
+    // One active follow-up per conversation and topic. The same target session
+    // keeps it; a different one takes it over, because whoever sent last is the
+    // session that needs the reply. The old record is closed through `watch`
+    // and kept in the history.
     const active = this.store
       .snapshot()
       .followups.find(
         (item) => item.chatId === chatId && item.threadId === threadId && item.status === "active",
       );
-    if (active) return { created: false, reason: "已有活跃跟进", id: active.id };
+    const takeover = active && active.targetAgentId !== targetAgentId ? active : undefined;
+    if (takeover) {
+      this.log(`接管控件：${chatId} 从 ${takeover.targetAgentId || "(空)"} 转到 ${targetAgentId}`);
+    }
+    if (active && !takeover) return { created: false, reason: "已有活跃跟进", id: active.id };
 
     try {
       const { followup } = await this.watch({
@@ -704,7 +740,7 @@ export class FeishuFollowupService {
         targetWorkspaceId: (input.targetWorkspaceId ?? "").trim(),
         targetSource: "auto-send",
       });
-      return { created: true, reason: decision.reason, id: followup.id };
+      return { created: true, reason: takeover ? "已从其他会话接管跟进" : decision.reason, id: followup.id };
     } catch (error) {
       this.log(`自动建立跟进失败：${chatId}`, error);
       return {
@@ -749,6 +785,28 @@ export class FeishuFollowupService {
       message: found ? "跟进已结束" : "没有找到这条跟进",
       state: await this.state(),
     };
+  }
+
+  // A follow-up whose owning session is gone would wake nobody and only time
+  // out, so closing the session releases it back to the history.
+  async releaseFollowupsOfAgent(agentId: string): Promise<number> {
+    const target = agentId.trim();
+    if (!target) return 0;
+    const now = this.now();
+    let released = 0;
+    await this.store.update((draft) => {
+      for (const item of draft.followups) {
+        if (item.targetAgentId !== target || item.status !== "active") continue;
+        item.status = "closed";
+        item.closedAt = now;
+        item.updatedAt = now;
+        released += 1;
+      }
+    });
+    if (released === 0) return 0;
+    this.log(`持有会话 ${target} 已关闭，释放 ${released} 条跟进`);
+    await this.followups.sync();
+    return released;
   }
 
   async deleteFollowup(id: string): Promise<{ ok: boolean; message: string; state: PublicState }> {

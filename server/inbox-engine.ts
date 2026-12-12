@@ -103,7 +103,7 @@ export function buildBindingWakePrompt(item: InboxItem, binding: GroupBinding): 
   const link = item.appLink ? `飞书直达链接：${item.appLink}` : "飞书直达链接：无";
   const instruction =
     binding.replyMode === "agent_can_reply"
-      ? "该群已授权自动跟进回复，你可以评估后直接通过 `lark-cli` 回复，并在本会话向用户汇报已发内容。"
+      ? "该群已授权自动跟进回复，你可以评估后直接通过 `lark-cli` 回复，并在本会话向用户汇报已发内容。回复后若要立刻被这条消息的后续回复唤醒，就调用 watch_feishu_followup（幂等）：chatId 用本群，threadId 用这条消息的话题；插件自带的自动跟进要等本轮结束才补建，本轮中途查不到属于正常。"
       : "请先拟定回复草稿给用户确认，不要直接向飞书发送。";
   return [
     `飞书群「${binding.chatName || item.chatName || item.chatId}」有新消息，这个群已经和当前会话长期绑定。`,
