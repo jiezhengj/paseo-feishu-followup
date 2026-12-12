@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   useAgent,
-  useAgents,
   useRpc,
   useSettings,
   useSubscription,
@@ -18,6 +17,7 @@ import {
   ScrollView,
   useToast,
 } from "@getpaseo/plugin/client/ui";
+import { AgentTargetPicker, useAgentTargets } from "./agent-targets.tsx";
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
   closeFollowup,
@@ -251,47 +251,6 @@ function Chip({
       >
         {label}
       </Text>
-    </Pressable>
-  );
-}
-
-function AgentOption({
-  theme,
-  agentRef,
-  selected = false,
-  onPress,
-}: {
-  theme: PluginTheme;
-  agentRef: AgentRef;
-  selected?: boolean;
-  onPress(): void;
-}) {
-  const agent = useAgent(agentRef);
-  const title = agent?.title?.trim() || `会话 ${shortId(agentRef.id)}`;
-  const detail = [agent?.provider, agent?.cwd].filter((part) => Boolean(part)).join(" · ");
-  return (
-    <Pressable
-      onPress={onPress}
-      style={{
-        padding: 12,
-        borderRadius: 10,
-        borderWidth: 1,
-        borderColor: selected ? theme.colors.accent : theme.colors.border,
-        backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface1,
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 10,
-      }}
-    >
-      <View style={{ flex: 1, gap: 3 }}>
-        <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }} numberOfLines={1}>
-          {title}
-        </Text>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }} numberOfLines={1}>
-          {detail || `ID: ${shortId(agentRef.id)}`}
-        </Text>
-      </View>
-      {selected ? <Icon name="Check" size={16} color={theme.colors.accent} /> : null}
     </Pressable>
   );
 }
@@ -531,7 +490,9 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
   const upsertBindingRpc = useRpc(upsertGroupBinding);
   const removeBindingRpc = useRpc(removeGroupBinding);
 
-  const agents = useAgents({ where: (agent) => agent.status !== "closed" });
+  // Every session the daemon knows about, newest first — including finished
+  // ones, since sending to a finished session resumes it.
+  const agentTargets = useAgentTargets();
   const workspaces = useWorkspaces();
 
   useEffect(() => {
@@ -1455,20 +1416,16 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
             <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
               选择目标会话
             </Text>
-            {agents.length === 0 ? (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                当前没有活跃会话。
-              </Text>
-            ) : null}
-            {agents.slice(0, 40).map((agentRef) => (
-              <AgentOption
-                key={agentRef.key}
-                theme={theme}
-                agentRef={agentRef}
-                selected={bindingAgentId === agentRef.id}
-                onPress={() => setBindingAgentId(agentRef.id)}
-              />
-            ))}
+            <AgentTargetPicker
+              theme={theme}
+              targets={agentTargets.targets}
+              loading={agentTargets.loading}
+              warnings={agentTargets.warnings}
+              selectedId={bindingAgentId}
+              onSelect={setBindingAgentId}
+              emptyText="没有可绑定的会话。"
+              maxRows={40}
+            />
             <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
               <ActionButton
                 theme={theme}
@@ -1534,8 +1491,8 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
         <Modal.Content scrollable>
           <View style={{ gap: 10 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              {agents.length === 0
-                ? "当前没有活跃会话。"
+              {agentTargets.targets.length === 0
+                ? "当前没有可选会话。"
                 : `选择接收这 ${pickTargets.length} 条消息的会话`}
             </Text>
             <FollowupCheckbox
@@ -1543,30 +1500,30 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
               value={alsoFollowup}
               onChange={setAlsoFollowup}
             />
-            {agents.slice(0, 40).map((agentRef) => (
-              <AgentOption
-                key={agentRef.key}
-                theme={theme}
-                agentRef={agentRef}
-                onPress={() => {
-                  const ids = pickTargets;
-                  void run(
-                    "dispatch",
-                    () =>
-                      dispatchAgentRpc({
-                        messageIds: ids,
-                        agentId: agentRef.id,
-                        alsoFollowup,
-                      }),
-                    () => {
-                      setSelected([]);
-                      setPickTargets([]);
-                      setPicker(null);
-                    },
-                  );
-                }}
-              />
-            ))}
+            <AgentTargetPicker
+              theme={theme}
+              targets={agentTargets.targets}
+              loading={agentTargets.loading}
+              warnings={agentTargets.warnings}
+              onSelect={(agentId) => {
+                const ids = pickTargets;
+                void run(
+                  "dispatch",
+                  () =>
+                    dispatchAgentRpc({
+                      messageIds: ids,
+                      agentId,
+                      alsoFollowup,
+                    }),
+                  () => {
+                    setSelected([]);
+                    setPickTargets([]);
+                    setPicker(null);
+                  },
+                );
+              }}
+              maxRows={40}
+            />
           </View>
         </Modal.Content>
       </Modal>
@@ -1783,23 +1740,25 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
                 3. 或直接派给已有活跃会话
               </Text>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                {agents.length === 0 ? "当前没有活跃会话" : "跳过新建会话，直接让该会话梳理这批消息"}
+                {agentTargets.targets.length === 0
+                  ? "当前没有可选会话"
+                  : "跳过新建会话，直接让该会话梳理这批消息"}
               </Text>
-              {agents.slice(0, 12).map((agentRef) => (
-                <AgentOption
-                  key={agentRef.key}
-                  theme={theme}
-                  agentRef={agentRef}
-                  selected={triageMode === "agent" && triageAgentId === agentRef.id}
-                  onPress={() => {
-                    setTriageMode("agent");
-                    setTriageAgentId(agentRef.id);
-                    setTriageProfileId("");
-                    setTriageProvider("");
-                    setTriageModel("");
-                  }}
-                />
-              ))}
+              <AgentTargetPicker
+                theme={theme}
+                targets={agentTargets.targets}
+                loading={agentTargets.loading}
+                warnings={agentTargets.warnings}
+                selectedId={triageMode === "agent" ? triageAgentId : ""}
+                maxRows={30}
+                onSelect={(agentId) => {
+                  setTriageMode("agent");
+                  setTriageAgentId(agentId);
+                  setTriageProfileId("");
+                  setTriageProvider("");
+                  setTriageModel("");
+                }}
+              />
             </View>
 
             <View style={{ gap: 6 }}>

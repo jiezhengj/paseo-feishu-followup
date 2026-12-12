@@ -3,7 +3,7 @@ import { useAgent, useWorkspace } from "@getpaseo/plugin/client";
 import type { AgentRef, WorkspaceRef } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, SettingsAction, SettingsRow, TextInput } from "@getpaseo/plugin/client/ui";
-import type { PublicGroupBinding } from "../shared/contracts.ts";
+import type { PublicAgentTarget, PublicGroupBinding } from "../shared/contracts.ts";
 import { shortId } from "./format.ts";
 
 export const Hairline = ({ theme }: { theme: PluginTheme }) => (
@@ -256,14 +256,36 @@ export function MessageTypeTiles({
   );
 }
 
-export function AgentChoice({ agentRef, active, onPress }: { agentRef: AgentRef; active: boolean; onPress(): void }) {
-  const agent = useAgent(agentRef);
-  const title = agent?.title?.trim() || `会话 ${shortId(agentRef.id)}`;
-  const detail = [agent?.provider, agent?.cwd].filter(Boolean).join(" · ");
+const TARGET_STATUS_LABELS: Record<string, string> = {
+  running: "正在处理",
+  idle: "空闲",
+  initializing: "启动中",
+  error: "出错",
+  closed: "已结束",
+};
+
+/** One session row in a settings picker, driven by the daemon's target list. */
+export function AgentTargetChoice({
+  target,
+  active,
+  onPress,
+}: {
+  target: PublicAgentTarget;
+  active: boolean;
+  onPress(): void;
+}) {
+  const title = target.title.trim() || `会话 ${shortId(target.id)}`;
+  const detail = [
+    TARGET_STATUS_LABELS[target.status] ?? target.status,
+    target.projectName || target.workspaceName,
+    target.provider,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   return (
     <SettingsAction
       label={title}
-      hint={detail || `ID: ${shortId(agentRef.id)}`}
+      hint={detail || `ID: ${shortId(target.id)}`}
       actionLabel={active ? "已选" : "选择"}
       onPress={onPress}
     />

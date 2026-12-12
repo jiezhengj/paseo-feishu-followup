@@ -140,6 +140,25 @@ export type PublicTriageProfile = z.infer<typeof triageProfileSchema>;
 export type PublicTriageProvider = z.infer<typeof triageProviderSchema>;
 export type TriageOptions = z.infer<typeof triageOptionsSchema>;
 
+export const agentTargetSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  status: z.string(),
+  provider: z.string(),
+  projectName: z.string(),
+  workspaceName: z.string(),
+  cwd: z.string(),
+  updatedAt: z.string(),
+});
+
+export const agentTargetsSchema = z.object({
+  targets: z.array(agentTargetSchema),
+  warnings: z.array(z.string()),
+});
+
+export type PublicAgentTarget = z.infer<typeof agentTargetSchema>;
+export type AgentTargets = z.infer<typeof agentTargetsSchema>;
+
 export const testConnectionResultSchema = z.object({
   ok: z.boolean(),
   message: z.string(),
@@ -266,6 +285,14 @@ export const listTriageOptions = defineRpc({
   name: "feishu-followup.list-triage-options",
   input: z.object({}),
   output: triageOptionsSchema,
+});
+
+export const listAgentTargets = defineRpc({
+  name: "feishu-followup.list-agent-targets",
+  input: z.object({
+    limit: z.number().int().min(1).max(500).default(300),
+  }),
+  output: agentTargetsSchema,
 });
 
 export const runAiTriage = defineRpc({

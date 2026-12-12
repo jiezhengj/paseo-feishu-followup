@@ -12,6 +12,8 @@ import type {
   StoredState,
 } from "../shared/types.ts";
 import type {
+  AgentTargets,
+  PublicAgentTarget,
   PublicState,
   PublicTriageProfile,
   PublicTriageProvider,
@@ -115,6 +117,31 @@ export function toTriageProfile(entry: unknown): PublicTriageProfile | null {
     thinkingOptionId: text(record.thinkingOptionId),
     systemPrompt: text(record.systemPrompt),
     notes: text(record.notes),
+  };
+}
+
+/** Normalizes one agent list entry into a pickable dispatch target. */
+export function toAgentTarget(entry: unknown): PublicAgentTarget | null {
+  if (!entry || typeof entry !== "object") return null;
+  const record = entry as Record<string, unknown>;
+  const agent = (record.agent ?? null) as Record<string, unknown> | null;
+  if (!agent || typeof agent !== "object") return null;
+  const id = text(agent.id);
+  if (!id) return null;
+  const project = (record.project ?? null) as Record<string, unknown> | null;
+  const internal = agent.internal === true;
+  const background = agent.background === true;
+  if (internal || background) return null;
+  if (text(agent.archivedAt)) return null;
+  return {
+    id,
+    title: text(agent.title),
+    status: text(agent.status),
+    provider: text(agent.provider),
+    projectName: project && typeof project === "object" ? text(project.projectName) : "",
+    workspaceName: project && typeof project === "object" ? text(project.workspaceName) : "",
+    cwd: text(agent.cwd),
+    updatedAt: text(agent.lastUserMessageAt) || text(agent.updatedAt),
   };
 }
 
@@ -1029,6 +1056,37 @@ export class FeishuFollowupService {
           : `已新建会话 ${created.agentId}（${created.provider}）处理 ${items.length} 条消息`,
       state: await this.state(),
     };
+  }
+
+  /**
+   * The sessions the user can hand an inbox message to: everything the daemon
+   * knows about, newest activity first. Closed sessions are included on purpose
+   * — sending to one resumes it, and that is where most of the history lives.
+   * The plugin's own agent snapshot is not used because it can be narrower than
+   * the daemon's list.
+   */
+  async listAgentTargets(limit = 300): Promise<AgentTargets> {
+    const api = this.getPaseo();
+    if (!api) {
+      return { targets: [], warnings: ["Paseo 会话未连接，暂时读不到会话列表"] };
+    }
+    try {
+      const result = await api.agents.list({
+        filter: { includeArchived: false, includeBackground: false },
+        sort: [{ key: "updated_at", direction: "desc" }],
+        page: { limit: Math.min(Math.max(Math.trunc(limit), 1), 500) },
+      });
+      const entries = Array.isArray(result?.entries) ? result.entries : [];
+      const targets: PublicAgentTarget[] = [];
+      for (const entry of entries) {
+        const target = toAgentTarget(entry);
+        if (target) targets.push(target);
+      }
+      return { targets, warnings: [] };
+    } catch (error) {
+      this.log("读取 Paseo 会话列表失败", error);
+      return { targets: [], warnings: ["读取 Paseo 会话列表失败"] };
+    }
   }
 
   /**

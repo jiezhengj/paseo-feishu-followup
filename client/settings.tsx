@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { useAgents, useRpc, useSettings, useWorkspaces } from "@getpaseo/plugin/client";
+import { useRpc, useSettings, useWorkspaces } from "@getpaseo/plugin/client";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
@@ -24,11 +24,12 @@ import {
 } from "../shared/contracts.ts";
 import type { PublicGroupBinding, PublicState, TriageOptions } from "../shared/contracts.ts";
 import { formatClock, shortId } from "./format.ts";
+import { TargetSearchField, useAgentTargets, useTargetSearch } from "./agent-targets.tsx";
 import { DEFAULT_SETTINGS, LIMITS, clampInteger, feishuSettings } from "../shared/settings.ts";
 import type { FeishuSettingsValues } from "../shared/settings.ts";
 import type { SettingsSaveResult } from "../shared/types.ts";
 import {
-  AgentChoice,
+  AgentTargetChoice,
   BindingRowItem,
   Hairline,
   LabeledInput,
@@ -245,7 +246,9 @@ function Form({
   const unmuteRpc = useRpc(unmuteChat);
   const upsertBindingRpc = useRpc(upsertGroupBinding);
   const removeBindingRpc = useRpc(removeGroupBinding);
-  const binderAgents = useAgents({ where: (agent) => agent.status !== "closed" });
+  const agentTargets = useAgentTargets();
+  const targetSearch = useTargetSearch(agentTargets.targets);
+  const binderAgents = targetSearch.filtered;
   const workspaces = useWorkspaces();
 
   const latestRevision = useRef(revision);
@@ -822,13 +825,21 @@ function Form({
         <Modal.Content scrollable>
           <View style={{ gap: 8 }}>
             {triageTargetPicker === "agent" ? (
-              binderAgents.length === 0 ? (
-                <SettingsRow label="当前没有活跃会话" hint="请先在 Paseo 打开或创建一个会话" />
-              ) : (
-                binderAgents.slice(0, 40).map((ref) => (
-                  <AgentChoice key={ref.key} agentRef={ref} active={draft.inboxAutoTriageTargetAgentId === ref.id} onPress={() => { updateImmediate({ inboxAutoTriageTargetAgentId: ref.id }); setTriageTargetPicker(null); }} />
-                ))
-              )
+              <>
+                <TargetSearchField
+                  theme={theme}
+                  query={targetSearch.query}
+                  onChange={targetSearch.setQuery}
+                  total={agentTargets.targets.length}
+                />
+                {binderAgents.length === 0 ? (
+                  <SettingsRow label="没有匹配的会话" hint="换个关键词，或先在 Paseo 里创建一个会话" />
+                ) : (
+                  binderAgents.slice(0, 40).map((target) => (
+                    <AgentTargetChoice key={target.id} target={target} active={draft.inboxAutoTriageTargetAgentId === target.id} onPress={() => { updateImmediate({ inboxAutoTriageTargetAgentId: target.id }); setTriageTargetPicker(null); }} />
+                  ))
+                )}
+              </>
             ) : workspaces.length === 0 ? (
               <SettingsRow label="还没有工作区" hint="请先在 Paseo 里创建一个工作区" />
             ) : (
@@ -852,11 +863,17 @@ function Form({
             <SettingsInput label="飞书群 ID" hint="可从上方点选或填写 oc_ 开头的群 ID" initialValue={bindingDraft.chatId} onChangeText={(v) => setBindingDraft((c) => ({ ...c, chatId: v }))} placeholder="oc_..." />
             <SettingsInput label="群名称（可选）" initialValue={bindingDraft.chatName} onChangeText={(v) => setBindingDraft((c) => ({ ...c, chatName: v }))} placeholder="例如：项目发布群" />
             <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>目标会话</Text>
+            <TargetSearchField
+              theme={theme}
+              query={targetSearch.query}
+              onChange={targetSearch.setQuery}
+              total={agentTargets.targets.length}
+            />
             {binderAgents.length === 0 ? (
-              <SettingsRow label="当前没有活跃会话" hint="先在 Paseo 里打开或创建一个会话" />
+              <SettingsRow label="没有匹配的会话" hint="换个关键词，或先在 Paseo 里创建一个会话" />
             ) : (
-              binderAgents.slice(0, 30).map((ref) => (
-                <AgentChoice key={ref.key} agentRef={ref} active={bindingDraft.targetAgentId === ref.id} onPress={() => setBindingDraft((c) => ({ ...c, targetAgentId: ref.id }))} />
+              binderAgents.slice(0, 30).map((target) => (
+                <AgentTargetChoice key={target.id} target={target} active={bindingDraft.targetAgentId === target.id} onPress={() => setBindingDraft((c) => ({ ...c, targetAgentId: target.id }))} />
               ))
             )}
             <SettingsSwitch label="启用这个绑定" value={bindingDraft.enabled} onValueChange={(v) => setBindingDraft((c) => ({ ...c, enabled: v }))} />

@@ -5,6 +5,7 @@ import {
   dispatchInboxToAgent,
   dispatchInboxToNewAgent,
   getState,
+  listAgentTargets,
   listTriageOptions,
   markInboxItem,
   muteChat,
@@ -141,6 +142,7 @@ export default function contribute(server: PluginServerContext) {
   );
 
   server.handle(listTriageOptions, async () => service.listTriageOptions());
+  server.handle(listAgentTargets, async (input) => service.listAgentTargets(input.limit));
 
   server.handle(runAiTriage, async (input) =>
     service.runTriage({
