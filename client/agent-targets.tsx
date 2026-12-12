@@ -10,8 +10,12 @@ import { shortId } from "./format.ts";
 export interface AgentTargetsState {
   targets: PublicAgentTarget[];
   warnings: string[];
-  /** Total sessions the daemon reports, which can exceed the page we fetched. */
+  /** Sessions matching the current filter, before the page slice. */
   total: number;
+  /** Sub-agent sessions filtered out because they are not offered by default. */
+  hiddenSubagents: number;
+  includeSubagents: boolean;
+  setIncludeSubagents(next: boolean): void;
   loading: boolean;
 }
 
@@ -31,38 +35,84 @@ const STATUS_LABELS: Record<string, string> = {
  */
 export function useAgentTargets(limit = 200): AgentTargetsState {
   const rpc = useRpc(listAgentTargets);
-  const [state, setState] = useState<AgentTargetsState>({
+  const [includeSubagents, setIncludeSubagents] = useState(false);
+  const [state, setState] = useState<Omit<AgentTargetsState, "includeSubagents" | "setIncludeSubagents">>({
     targets: [],
     warnings: [],
     total: 0,
+    hiddenSubagents: 0,
     loading: true,
   });
 
   useEffect(() => {
     let alive = true;
     setState((current) => ({ ...current, loading: true }));
-    void rpc({ limit })
+    void rpc({ includeSubagents, limit })
       .then((result) => {
         if (!alive) return;
         setState({
           targets: result.targets,
           warnings: result.warnings,
           total: result.total,
+          hiddenSubagents: result.hiddenSubagents,
           loading: false,
         });
       })
       .catch(() => {
         if (!alive) return;
-        setState({ targets: [], warnings: ["读取会话列表失败"], total: 0, loading: false });
+        setState({
+          targets: [],
+          warnings: ["读取会话列表失败"],
+          total: 0,
+          hiddenSubagents: 0,
+          loading: false,
+        });
       });
     return () => {
       alive = false;
     };
     // The rpc handle is stable for the lifetime of the surface.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [limit]);
+  }, [limit, includeSubagents]);
 
-  return state;
+  return { ...state, includeSubagents, setIncludeSubagents };
+}
+
+/** Sub-agent sessions are noise for dispatching, so they are opt-in. */
+export function SubagentToggle({
+  theme,
+  include,
+  hidden,
+  onChange,
+}: {
+  theme: PluginTheme;
+  include: boolean;
+  hidden: number;
+  onChange(next: boolean): void;
+}) {
+  if (hidden === 0 && !include) return null;
+  return (
+    <Pressable
+      onPress={() => onChange(!include)}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+        paddingVertical: 4,
+      }}
+    >
+      <Icon
+        name={include ? "CheckSquare" : "Square"}
+        size={14}
+        color={include ? theme.colors.accent : theme.colors.foregroundMuted}
+      />
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+        {include
+          ? "包含 Agent 调起的子会话"
+          : `已隐藏 ${hidden} 个 Agent 调起的子会话（点此显示）`}
+      </Text>
+    </Pressable>
+  );
 }
 
 function matches(target: PublicAgentTarget, query: string): boolean {
@@ -136,10 +186,16 @@ export function AgentTargetPicker({
   emptyText = "没有可派发的会话",
   maxRows = 60,
   total,
+  hiddenSubagents = 0,
+  includeSubagents = false,
+  onIncludeSubagentsChange,
 }: {
   theme: PluginTheme;
   targets: readonly PublicAgentTarget[];
   total?: number;
+  hiddenSubagents?: number;
+  includeSubagents?: boolean;
+  onIncludeSubagentsChange?: (next: boolean) => void;
   loading?: boolean;
   warnings?: readonly string[];
   selectedId?: string;
@@ -158,6 +214,14 @@ export function AgentTargetPicker({
         onChange={setQuery}
         total={total ?? targets.length}
       />
+      {onIncludeSubagentsChange ? (
+        <SubagentToggle
+          theme={theme}
+          include={includeSubagents}
+          hidden={hiddenSubagents}
+          onChange={onIncludeSubagentsChange}
+        />
+      ) : null}
       {warnings.map((warning) => (
         <Text key={warning} style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
           {warning}
@@ -175,7 +239,11 @@ export function AgentTargetPicker({
       {shown.map((target) => {
         const selected = target.id === selectedId;
         const statusLabel = STATUS_LABELS[target.status] ?? target.status;
-        const detail = [target.projectName || target.workspaceName, target.provider]
+        const detail = [
+          target.parentAgentId !== "" ? "子会话" : "",
+          target.projectName || target.workspaceName,
+          target.provider,
+        ]
           .filter((part) => Boolean(part))
           .join(" · ");
         return (

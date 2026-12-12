@@ -142,7 +142,12 @@ export default function contribute(server: PluginServerContext) {
   );
 
   server.handle(listTriageOptions, async () => service.listTriageOptions());
-  server.handle(listAgentTargets, async (input) => service.listAgentTargets(input.limit));
+  server.handle(listAgentTargets, async (input) =>
+    service.listAgentTargets({
+      includeSubagents: input.includeSubagents,
+      limit: input.limit,
+    }),
+  );
 
   server.handle(runAiTriage, async (input) =>
     service.runTriage({

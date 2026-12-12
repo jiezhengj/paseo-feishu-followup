@@ -149,13 +149,17 @@ export const agentTargetSchema = z.object({
   workspaceName: z.string(),
   cwd: z.string(),
   updatedAt: z.string(),
+  /** Set when this session was opened by another session instead of by the user. */
+  parentAgentId: z.string(),
 });
 
 export const agentTargetsSchema = z.object({
   targets: z.array(agentTargetSchema),
   warnings: z.array(z.string()),
-  /** How many sessions the daemon reports in total, so the UI can say "showing N of M". */
+  /** How many sessions match the filter, before the page slice. */
   total: z.number().int().nonnegative(),
+  /** Sub-agent sessions left out of `targets` because the caller did not ask for them. */
+  hiddenSubagents: z.number().int().nonnegative(),
 });
 
 export type PublicAgentTarget = z.infer<typeof agentTargetSchema>;
@@ -292,8 +296,9 @@ export const listTriageOptions = defineRpc({
 export const listAgentTargets = defineRpc({
   name: "feishu-followup.list-agent-targets",
   input: z.object({
-    // The daemon caps fetch_agents pages at 200; asking for more is a protocol error.
-    limit: z.number().int().min(1).max(200).default(200),
+    // Sessions opened by another session are noise unless explicitly asked for.
+    includeSubagents: z.boolean().default(false),
+    limit: z.number().int().min(1).max(500).default(200),
   }),
   output: agentTargetsSchema,
 });

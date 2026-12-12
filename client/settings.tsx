@@ -24,7 +24,12 @@ import {
 } from "../shared/contracts.ts";
 import type { PublicGroupBinding, PublicState, TriageOptions } from "../shared/contracts.ts";
 import { formatClock, shortId } from "./format.ts";
-import { TargetSearchField, useAgentTargets, useTargetSearch } from "./agent-targets.tsx";
+import {
+  SubagentToggle,
+  TargetSearchField,
+  useAgentTargets,
+  useTargetSearch,
+} from "./agent-targets.tsx";
 import { DEFAULT_SETTINGS, LIMITS, clampInteger, feishuSettings } from "../shared/settings.ts";
 import type { FeishuSettingsValues } from "../shared/settings.ts";
 import type { SettingsSaveResult } from "../shared/types.ts";
@@ -832,6 +837,12 @@ function Form({
                   onChange={targetSearch.setQuery}
                   total={agentTargets.total}
                 />
+                <SubagentToggle
+                  theme={theme}
+                  include={agentTargets.includeSubagents}
+                  hidden={agentTargets.hiddenSubagents}
+                  onChange={agentTargets.setIncludeSubagents}
+                />
                 {binderAgents.length === 0 ? (
                   <SettingsRow label="没有匹配的会话" hint="换个关键词，或先在 Paseo 里创建一个会话" />
                 ) : (
@@ -868,6 +879,12 @@ function Form({
               query={targetSearch.query}
               onChange={targetSearch.setQuery}
               total={agentTargets.total}
+            />
+            <SubagentToggle
+              theme={theme}
+              include={agentTargets.includeSubagents}
+              hidden={agentTargets.hiddenSubagents}
+              onChange={agentTargets.setIncludeSubagents}
             />
             {binderAgents.length === 0 ? (
               <SettingsRow label="没有匹配的会话" hint="换个关键词，或先在 Paseo 里创建一个会话" />

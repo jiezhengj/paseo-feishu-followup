@@ -123,6 +123,15 @@ export function toTriageProfile(entry: unknown): PublicTriageProfile | null {
 /** The daemon rejects fetch_agents pages larger than this. */
 const AGENT_TARGET_PAGE_LIMIT = 200;
 
+/** Upper bound on pages walked when collecting sessions, so one RPC stays cheap. */
+const AGENT_TARGET_MAX_PAGES = 6;
+
+/** How the session picker wants the daemon's session list narrowed. */
+export interface ListAgentTargetsOptions {
+  includeSubagents?: boolean;
+  limit?: number;
+}
+
 /** Normalizes one agent list entry into a pickable dispatch target. */
 export function toAgentTarget(entry: unknown): PublicAgentTarget | null {
   if (!entry || typeof entry !== "object") return null;
@@ -136,6 +145,7 @@ export function toAgentTarget(entry: unknown): PublicAgentTarget | null {
   const background = agent.background === true;
   if (internal || background) return null;
   if (text(agent.archivedAt)) return null;
+  const labels = (agent.labels ?? null) as Record<string, unknown> | null;
   return {
     id,
     title: text(agent.title),
@@ -145,6 +155,7 @@ export function toAgentTarget(entry: unknown): PublicAgentTarget | null {
     workspaceName: project && typeof project === "object" ? text(project.workspaceName) : "",
     cwd: text(agent.cwd),
     updatedAt: text(agent.lastUserMessageAt) || text(agent.updatedAt),
+    parentAgentId: labels && typeof labels === "object" ? text(labels["paseo.parent-agent-id"]) : "",
   };
 }
 
@@ -1068,29 +1079,62 @@ export class FeishuFollowupService {
    * The plugin's own agent snapshot is not used because it can be narrower than
    * the daemon's list.
    */
-  async listAgentTargets(limit = AGENT_TARGET_PAGE_LIMIT): Promise<AgentTargets> {
+  async listAgentTargets(options: ListAgentTargetsOptions = {}): Promise<AgentTargets> {
+    const includeSubagents = options.includeSubagents === true;
+    const limit = Math.min(Math.max(Math.trunc(options.limit ?? AGENT_TARGET_PAGE_LIMIT), 1), 500);
     const api = this.getPaseo();
     if (!api) {
-      return { targets: [], warnings: ["Paseo 会话未连接，暂时读不到会话列表"], total: 0 };
+      return {
+        targets: [],
+        warnings: ["Paseo 会话未连接，暂时读不到会话列表"],
+        total: 0,
+        hiddenSubagents: 0,
+      };
     }
     try {
-      const result = await api.agents.list({
-        filter: { includeArchived: false, includeBackground: false },
-        sort: [{ key: "updated_at", direction: "desc" }],
-        page: { limit: Math.min(Math.max(Math.trunc(limit), 1), AGENT_TARGET_PAGE_LIMIT) },
-      });
-      const entries = Array.isArray(result?.entries) ? result.entries : [];
-      const targets: PublicAgentTarget[] = [];
-      for (const entry of entries) {
-        const target = toAgentTarget(entry);
-        if (target) targets.push(target);
+      const collected: PublicAgentTarget[] = [];
+      let hiddenSubagents = 0;
+      let cursor: string | null = null;
+      for (let page = 0; page < AGENT_TARGET_MAX_PAGES; page += 1) {
+        const result = await api.agents.list({
+          filter: { includeArchived: false, includeBackground: false },
+          sort: [{ key: "updated_at", direction: "desc" }],
+          page: cursor
+            ? { limit: AGENT_TARGET_PAGE_LIMIT, cursor }
+            : { limit: AGENT_TARGET_PAGE_LIMIT },
+        });
+        const entries = Array.isArray(result?.entries) ? result.entries : [];
+        for (const entry of entries) {
+          const target = toAgentTarget(entry);
+          if (!target) continue;
+          if (target.parentAgentId !== "" && !includeSubagents) {
+            hiddenSubagents += 1;
+            continue;
+          }
+          collected.push(target);
+        }
+        const info = result?.pageInfo as
+          | { hasMore?: unknown; nextCursor?: unknown }
+          | undefined;
+        const next = typeof info?.nextCursor === "string" ? info.nextCursor : "";
+        if (info?.hasMore !== true || next === "") break;
+        if (collected.length >= limit) break;
+        cursor = next;
       }
-      const reported = Number((result?.pageInfo as { totalCount?: unknown } | undefined)?.totalCount);
-      const total = Number.isFinite(reported) && reported > 0 ? reported : targets.length;
-      return { targets, warnings: [], total };
+      return {
+        targets: collected.slice(0, limit),
+        warnings: [],
+        total: collected.length,
+        hiddenSubagents,
+      };
     } catch (error) {
       this.log("读取 Paseo 会话列表失败", error);
-      return { targets: [], warnings: ["读取 Paseo 会话列表失败"], total: 0 };
+      return {
+        targets: [],
+        warnings: ["读取 Paseo 会话列表失败"],
+        total: 0,
+        hiddenSubagents: 0,
+      };
     }
   }
 
