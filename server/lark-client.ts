@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { resolveLarkInvocation } from "./lark-command.ts";
 import type { ChatKind, RawLarkMessage } from "../shared/types.ts";
 
 /**
@@ -22,19 +24,81 @@ export type LarkRunner = (
 
 export const DEFAULT_LARK_TIMEOUT_MS = 25_000;
 
-export function createExecFileRunner(): LarkRunner {
-  return (command, args, options) =>
+export type LarkCliErrorCode = "spawn" | "exec" | "timeout";
+
+/** A failed `lark-cli` call, classified so the UI can tell a path problem from a login problem. */
+export class LarkCliError extends Error {
+  readonly code: LarkCliErrorCode;
+
+  constructor(message: string, code: LarkCliErrorCode) {
+    super(message);
+    this.name = "LarkCliError";
+    this.code = code;
+  }
+}
+
+export interface ExecFileRunnerOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  fileExists?: (path: string) => boolean;
+  readTextFile?: (path: string) => string | null;
+  execPath?: string;
+  /** Only for tests: lets a fake record what would have been spawned. */
+  execFileFn?: typeof execFile;
+}
+
+export function createExecFileRunner(options: ExecFileRunnerOptions = {}): LarkRunner {
+  const resolveOptions = {
+    platform: options.platform ?? process.platform,
+    env: options.env ?? process.env,
+    fileExists: options.fileExists ?? ((path: string) => existsSync(path)),
+    readTextFile:
+      options.readTextFile ??
+      ((path: string) => {
+        try {
+          return readFileSync(path, "utf8");
+        } catch {
+          return null;
+        }
+      }),
+    execPath: options.execPath ?? process.execPath,
+  };
+  const spawnFile = options.execFileFn ?? execFile;
+
+  return (command, args, callOptions) =>
     new Promise((resolve, reject) => {
-      execFile(
-        command,
-        [...args],
-        { timeout: options.timeoutMs, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" },
+      let invocation;
+      try {
+        // Also throws LarkCommandError with an actionable message on Windows.
+        invocation = resolveLarkInvocation(command, resolveOptions);
+      } catch (error) {
+        reject(error);
+        return;
+      }
+      spawnFile(
+        invocation.command,
+        [...invocation.prefixArgs, ...args],
+        { timeout: callOptions.timeoutMs, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" },
         (error, stdout, stderr) => {
           if (error) {
-            const detail = String(stderr ?? "").trim() || error.message;
-            const wrapped = new Error(`${command} failed: ${detail.slice(0, 600)}`);
-            wrapped.name = error.name === "AbortError" ? "AbortError" : "LarkCliError";
-            reject(wrapped);
+            const original = error as NodeJS.ErrnoException & { killed?: boolean };
+            const timedOut = original.killed === true || original.name === "AbortError";
+            const spawnFailed = original.code === "ENOENT" || original.code === "EINVAL";
+            const detail = String(stderr ?? "").trim() || original.message;
+            if (spawnFailed) {
+              reject(
+                new LarkCliError(
+                  `找不到可执行的 lark-cli（尝试运行 ${invocation.command}，${original.code}）：${detail.slice(0, 600)}`,
+                  "spawn",
+                ),
+              );
+              return;
+            }
+            if (timedOut) {
+              reject(new LarkCliError(`${invocation.command} 执行超时：${detail.slice(0, 600)}`, "timeout"));
+              return;
+            }
+            reject(new LarkCliError(`${invocation.command} failed: ${detail.slice(0, 600)}`, "exec"));
             return;
           }
           resolve({ stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
@@ -59,6 +123,14 @@ export interface LarkIdentity {
   tokenStatus: string;
   userName: string;
   openId: string;
+  /** Whether the CLI reports this identity as usable right now. */
+  available: boolean;
+  identitySource: string;
+  defaultAs: string;
+  /** The CLI's own one-line status, kept verbatim for diagnostics. */
+  message: string;
+  hint: string;
+  profileSource: string;
 }
 
 export interface ListChatMessagesInput {
@@ -98,6 +170,8 @@ export interface LarkChatInfo {
 
 export interface LarkClient {
   whoami(): Promise<LarkIdentity>;
+  /** Runs `whoami` without `--as`, showing which identity the CLI defaults to (usually the bot). */
+  autoIdentity(): Promise<LarkIdentity>;
   /** Basic chat facts: private chat vs group, group name and topic mode. */
   getChatInfo(chatId: string): Promise<LarkChatInfo>;
   /** Message details by id, used to resolve which chat a sent message landed in. */
@@ -250,9 +324,14 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
   const timeoutMs = config.timeoutMs ?? DEFAULT_LARK_TIMEOUT_MS;
   const runner = config.runner ?? createExecFileRunner();
 
-  const baseArgs = (): string[] => {
+  const profileArgs = (): string[] => {
     const args: string[] = [];
     if (profile) args.push("--profile", profile);
+    return args;
+  };
+
+  const baseArgs = (): string[] => {
+    const args = profileArgs();
     args.push("--as", "user");
     return args;
   };
@@ -262,8 +341,7 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
     return unwrapEnvelope(extractJson(stdout));
   };
 
-  const whoami = async (): Promise<LarkIdentity> => {
-    const data = await run([...baseArgs(), "whoami", "--json"]);
+  const parseIdentity = (data: unknown): LarkIdentity => {
     const record = isRecord(data) ? data : {};
     const onBehalfOf = isRecord(record.onBehalfOf) ? record.onBehalfOf : {};
     return {
@@ -274,8 +352,19 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
       tokenStatus: readString(record, "tokenStatus"),
       userName: readString(onBehalfOf, "userName", "name"),
       openId: readString(onBehalfOf, "openId", "open_id"),
+      available: record.available === true,
+      identitySource: readString(record, "identitySource"),
+      defaultAs: readString(record, "defaultAs"),
+      message: readString(record, "message"),
+      hint: readString(record, "hint"),
+      profileSource: readString(record, "profileSource"),
     };
   };
+
+  const whoami = async (): Promise<LarkIdentity> => parseIdentity(await run([...baseArgs(), "whoami", "--json"]));
+
+  const autoIdentity = async (): Promise<LarkIdentity> =>
+    parseIdentity(await run([...profileArgs(), "whoami", "--json"]));
 
   const getChatInfo = async (chatId: string): Promise<LarkChatInfo> => {
     const id = chatId.trim();
@@ -399,6 +488,7 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
 
   return {
     whoami,
+    autoIdentity,
     getChatInfo,
     getMessages,
     listChatMessages,

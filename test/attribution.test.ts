@@ -57,7 +57,9 @@ function state(overrides: Partial<PublicState> = {}): PublicState {
     inboxItems: [],
     connection: {
       status: "ready",
+      kind: "ok",
       message: "",
+      details: [],
       userName: "我",
       openId: "ou_me",
       profile: "",
@@ -150,7 +152,9 @@ test("timeouts and connection errors switch the workspace badge to warning", () 
     state({
       connection: {
         status: "error",
+        kind: "auth",
         message: "需要重新登录",
+        details: [],
         userName: "",
         openId: "",
         profile: "",

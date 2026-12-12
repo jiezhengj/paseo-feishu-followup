@@ -22,7 +22,8 @@ import type {
 import { createAgentInWorkspace, createAgentWaker, type AgentWaker, type PaseoApiLike } from "./agent-waker.ts";
 import { FollowupEngine } from "./followup-engine.ts";
 import { InboxEngine, buildTriagePrompt } from "./inbox-engine.ts";
-import { createLarkClient, type LarkClient, type LarkClientConfig, type LarkIdentity } from "./lark-client.ts";
+import { createLarkClient, LarkCliError, type LarkClient, type LarkClientConfig, type LarkIdentity } from "./lark-client.ts";
+import { LarkCommandError } from "./lark-command.ts";
 import { isQuietHours } from "./quiet-hours.ts";
 import { FeishuStore, pruneInboxItems, pruneMutedChats } from "./store.ts";
 
@@ -268,7 +269,9 @@ export class FeishuFollowupService {
   private readonly inbox: InboxEngine;
   private connection: ConnectionState = {
     status: "unknown",
+    kind: "other",
     message: "",
+    details: [],
     userName: "",
     openId: "",
     profile: "",
@@ -408,7 +411,9 @@ export class FeishuFollowupService {
 
   async testConnection(overrides: { larkCliPath?: string; larkProfile?: string } = {}): Promise<{
     ok: boolean;
+    kind: "ok" | "auth" | "spawn" | "other";
     message: string;
+    details: string[];
     userName: string;
     openId: string;
     profile: string;
@@ -422,6 +427,8 @@ export class FeishuFollowupService {
       larkCliPath: overrides.larkCliPath?.trim() || settings.larkCliPath,
       larkProfile: overrides.larkProfile !== undefined ? overrides.larkProfile.trim() : settings.larkProfile,
     };
+    const cliPath = (effective.larkCliPath ?? "").trim() || "lark-cli";
+    const profile = effective.larkProfile.trim();
     try {
       const identity: LarkIdentity = await this.clientFor(effective).whoami();
       const tokenReady =
@@ -429,15 +436,30 @@ export class FeishuFollowupService {
         identity.tokenStatus === "valid" ||
         identity.tokenStatus === "needs_refresh";
       const ok = identity.identity === "user" && tokenReady;
+      const kind: "ok" | "auth" = ok ? "ok" : "auth";
       const refreshNote = identity.tokenStatus === "needs_refresh" ? "，令牌将在下次请求时自动续期" : "";
+      const resolvedProfile = identity.profile || profile;
+      const details: string[] = [];
+      if (!ok) {
+        if (!profile) {
+          details.push(
+            `留空配置名时使用的是 CLI 默认 profile，可用 lark-cli config show 查看（当前默认：${identity.profile || "未知"}）`,
+          );
+        }
+        if (identity.message) details.push(`CLI 原文：${identity.message}`);
+        details.push("注意：lark-cli whoami 不带 --as user 时显示的是应用/机器人身份，不代表用户态已登录");
+        details.push(`修复：lark-cli ${resolvedProfile ? `--profile ${resolvedProfile} ` : ""}auth login`);
+      }
       this.connection = {
         status: ok ? "ready" : "error",
+        kind,
         message: ok
           ? `已连接，以用户身份读取（${identity.brand || "feishu"}${refreshNote}）`
-          : `当前身份 ${identity.identity || "未知"}，令牌状态 ${identity.tokenStatus || "未知"}`,
+          : `profile「${identity.profile || profile || "CLI 默认"}」的用户身份未登录（令牌状态 ${identity.tokenStatus || "未知"}）`,
+        details,
         userName: identity.userName,
         openId: identity.openId,
-        profile: identity.profile || effective.larkProfile,
+        profile: resolvedProfile,
         brand: identity.brand,
         checkedAt: this.now(),
       };
@@ -449,7 +471,9 @@ export class FeishuFollowupService {
       }
       return {
         ok,
+        kind,
         message: this.connection.message,
+        details: this.connection.details,
         userName: identity.userName,
         openId: identity.openId,
         profile: this.connection.profile,
@@ -457,22 +481,75 @@ export class FeishuFollowupService {
         tokenStatus: identity.tokenStatus,
       };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const failure = error instanceof Error ? error.message : String(error);
+      // A missing binary and a missing login are different problems: only the first is a path fix.
+      const spawnFailure =
+        error instanceof LarkCommandError ||
+        (error instanceof LarkCliError && error.code === "spawn") ||
+        /ENOENT|EINVAL|找不到可执行的 lark-cli|找不到 lark-cli/.test(failure);
+      if (spawnFailure) {
+        const details = [
+          `当前设置：${cliPath}${effective.larkProfile ? `（profile：${effective.larkProfile}）` : "（使用 CLI 默认 profile）"}`,
+          `原始错误：${failure.slice(0, 400)}`,
+          process.platform === "win32"
+            ? "Windows 上 npm 全局安装只有 lark-cli.cmd，插件会自动解析；若仍失败，请把该路径填成 lark-cli.cmd 或 lark-cli.exe 的完整路径（可用 where lark-cli 查找）"
+            : "请确认该项是本机可执行的 lark-cli，可用 `which lark-cli` 查看当前安装位置，或填成绝对路径",
+        ];
+        this.connection = {
+          status: "error",
+          kind: "spawn",
+          message: "找不到可执行的 lark-cli",
+          details,
+          userName: "",
+          openId: "",
+          profile,
+          brand: "",
+          checkedAt: this.now(),
+        };
+        return {
+          ok: false,
+          kind: "spawn",
+          message: this.connection.message,
+          details: this.connection.details,
+          userName: "",
+          openId: "",
+          profile,
+          brand: "",
+          tokenStatus: "",
+        };
+      }
+      const details = [
+        `执行的命令：${cliPath} ${profile ? `--profile ${profile} ` : ""}--as user whoami --json`,
+        `错误摘要：${failure.slice(0, 400)}`,
+      ];
+      try {
+        const probe = await this.clientFor(effective).autoIdentity();
+        details.push(
+          `CLI 默认身份：${probe.identity || "未知"}（${probe.available ? "可用" : "不可用"}，令牌状态 ${probe.tokenStatus || "未知"}）`,
+        );
+      } catch (probeError) {
+        const probeMessage = probeError instanceof Error ? probeError.message : String(probeError);
+        details.push(`无法探测 CLI 默认身份：${probeMessage.slice(0, 400)}`);
+      }
       this.connection = {
         status: "error",
-        message,
+        kind: "other",
+        message: "调用 lark-cli 失败",
+        details,
         userName: "",
         openId: "",
-        profile: settings.larkProfile,
+        profile,
         brand: "",
         checkedAt: this.now(),
       };
       return {
         ok: false,
-        message,
+        kind: "other",
+        message: this.connection.message,
+        details: this.connection.details,
         userName: "",
         openId: "",
-        profile: settings.larkProfile,
+        profile,
         brand: "",
         tokenStatus: "",
       };

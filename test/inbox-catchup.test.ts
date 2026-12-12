@@ -14,7 +14,7 @@ import type { LarkClient } from "../server/lark-client.ts";
 import { FeishuFollowupService } from "../server/service.ts";
 import { FeishuStore } from "../server/store.ts";
 import type { InboxItem } from "../shared/types.ts";
-import { message, settings, tempDir } from "./helpers.ts";
+import { larkIdentity, message, settings, tempDir } from "./helpers.ts";
 
 const NOW = 20_000_000_000;
 const HOUR = 3_600_000;
@@ -40,15 +40,8 @@ function searchableClient(messages: ReturnType<typeof message>[]): {
   return {
     inputs,
     client: {
-      whoami: async () => ({
-        profile: "",
-        appId: "",
-        brand: "feishu",
-        identity: "user",
-        tokenStatus: "ready",
-        userName: "我",
-        openId: "ou_me",
-      }),
+      whoami: async () => larkIdentity({ userName: "我", openId: "ou_me" }),
+    autoIdentity: async () => larkIdentity({ identity: "bot" }),
       getChatInfo: async () => ({ chatMode: "", name: "", groupMessageType: "" }),
       getMessages: async () => [],
       listChatMessages: async () => [],

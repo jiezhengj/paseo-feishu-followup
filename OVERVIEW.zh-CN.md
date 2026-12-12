@@ -27,6 +27,12 @@
 2. `lark-cli` 配置名称。留空表示不传 `--profile`，使用本机默认配置；只有你确实使用多个配置时才需要填写。
 3. 点击测试连接。插件会执行 `whoami`，显示当前用户名和 open_id，确认身份与登录状态。
 
+还有三点需要留意：
+
+- 配置名留空时，插件不传 `--profile`，由 `lark-cli` 使用它自己的默认配置；默认配置是哪个可以用 `lark-cli config show` 查看。
+- `lark-cli whoami` 不带 `--as user` 时显示的是应用/机器人身份，看到「已登录」并不代表用户态已登录。插件固定只用 `--as user` 的用户身份，所以要确认目标配置上完成过一次 `lark-cli --profile <名称> auth login`（使用默认配置时可省略 `--profile`）。
+- Windows 上 npm 全局安装只提供 `lark-cli.cmd` 这一层 shim，插件会自动解析并用 node 执行；如果仍然失败，请在「lark-cli 路径」里填 `lark-cli.cmd`（或 `lark-cli.exe`）的完整路径，可用 `where lark-cli` 查找。
+
 如果测试连接提示 token 未就绪，重新执行用户登录即可。
 
 # 能力与开关

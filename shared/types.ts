@@ -80,9 +80,16 @@ export interface InboxItem {
   triagedAt: number | null;
 }
 
+/** `spawn` means the binary could not be started; `auth` means it ran but is not signed in. */
+export type ConnectionKind = "ok" | "auth" | "spawn" | "other";
+
 export interface ConnectionState {
   status: "unknown" | "ready" | "error";
+  /** Why the last check ended the way it did, so the UI can pick the right fix. */
+  kind: ConnectionKind;
   message: string;
+  /** Extra diagnostic lines shown under an abnormal connection state. */
+  details: string[];
   userName: string;
   openId: string;
   profile: string;

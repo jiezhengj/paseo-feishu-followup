@@ -27,6 +27,12 @@ Once signed in, confirm three things on the plugin settings page in Paseo:
 2. The `lark-cli` profile name. Leaving it empty means no `--profile` is passed and the machine default is used; fill it in only if you really use several profiles.
 3. Click test connection. The plugin runs `whoami` and shows the current user name and open_id to confirm the identity and the sign-in state.
 
+Three more things are worth knowing:
+
+- When the profile name is empty the plugin passes no `--profile`, so `lark-cli` uses its own default profile; run `lark-cli config show` to see which one that is.
+- `lark-cli whoami` without `--as user` shows the app/bot identity, so seeing "signed in" there does not mean the user identity is signed in. The plugin only ever uses the `--as user` identity, so make sure `lark-cli --profile <name> auth login` has been completed once on the target profile (omit `--profile` when using the default profile).
+- On Windows an npm global install only provides a `lark-cli.cmd` shim. The plugin resolves it and runs it through node; if that still fails, put the full path to `lark-cli.cmd` (or `lark-cli.exe`) in the `lark-cli` path field. `where lark-cli` prints that path.
+
 If the test connection reports that the token is not ready, sign in as the user again.
 
 # Settings

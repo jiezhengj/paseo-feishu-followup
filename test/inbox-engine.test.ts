@@ -11,7 +11,7 @@ import {
 } from "../server/inbox-engine.ts";
 import type { LarkClient } from "../server/lark-client.ts";
 import { FeishuStore } from "../server/store.ts";
-import { followup, message, settings, tempDir } from "./helpers.ts";
+import { followup, larkIdentity, message, settings, tempDir } from "./helpers.ts";
 
 const NOW = 20_000_000_000;
 
@@ -125,15 +125,8 @@ function fakeClient(messages: Awaited<ReturnType<LarkClient["searchMessages"]>>)
       return state.calls;
     },
     client: {
-      whoami: async () => ({
-        profile: "",
-        appId: "",
-        brand: "feishu",
-        identity: "user",
-        tokenStatus: "ready",
-        userName: "我",
-        openId: "ou_me",
-      }),
+      whoami: async () => larkIdentity({ userName: "我", openId: "ou_me" }),
+    autoIdentity: async () => larkIdentity({ identity: "bot" }),
       getChatInfo: async () => ({ chatMode: "", name: "", groupMessageType: "" }),
       getMessages: async () => [],
       listChatMessages: async () => [],

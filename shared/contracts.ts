@@ -67,9 +67,13 @@ export const groupBindingSchema = z.object({
   triggerCount: z.number(),
 });
 
+export const connectionKindSchema = z.enum(["ok", "auth", "spawn", "other"]);
+
 export const connectionSchema = z.object({
   status: z.enum(["unknown", "ready", "error"]),
+  kind: connectionKindSchema,
   message: z.string(),
+  details: z.array(z.string()),
   userName: z.string(),
   openId: z.string(),
   profile: z.string(),
@@ -167,7 +171,9 @@ export type AgentTargets = z.infer<typeof agentTargetsSchema>;
 
 export const testConnectionResultSchema = z.object({
   ok: z.boolean(),
+  kind: connectionKindSchema,
   message: z.string(),
+  details: z.array(z.string()),
   userName: z.string(),
   openId: z.string(),
   profile: z.string(),

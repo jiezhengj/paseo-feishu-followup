@@ -52,6 +52,17 @@ type SettingsTab = "connection" | "inbox" | "triage" | "bindings";
 type TriageTargetPicker = "agent" | "workspace" | null;
 type SaveState = "idle" | "saving" | "saved" | "error";
 
+/** A spawn failure is a path problem; only `auth` needs the login command. */
+function connectionErrorHint(kind: PublicState["connection"]["kind"], profile: string): string | null {
+  if (kind === "auth") {
+    return `请以用户身份登录：lark-cli ${profile.trim() ? `--profile ${profile.trim()} ` : ""}auth login`;
+  }
+  if (kind === "spawn") {
+    return "请填写 lark-cli 的安装位置（Windows 通常是 %APPDATA%\\npm\\lark-cli.cmd，macOS/Linux 可用 which lark-cli 查到绝对路径）";
+  }
+  return null;
+}
+
 interface FormDraft {
   larkCliPath: string;
   larkProfile: string;
@@ -229,7 +240,13 @@ function Form({
   const [testing, setTesting] = useState(false);
   const [showAdvancedTriage, setShowAdvancedTriage] = useState(false);
   const [triageTargetPicker, setTriageTargetPicker] = useState<TriageTargetPicker>(null);
-  const [connection, setConnection] = useState<{ ok: boolean; message: string; userName: string } | null>(null);
+  const [connection, setConnection] = useState<{
+    ok: boolean;
+    kind: PublicState["connection"]["kind"];
+    message: string;
+    details: string[];
+    userName: string;
+  } | null>(null);
   const [muted, setMuted] = useState<PublicState["mutedChats"]>([]);
   const [bindings, setBindings] = useState<PublicGroupBinding[]>([]);
   const [groups, setGroups] = useState<Array<{ chatId: string; chatName: string }>>([]);
@@ -377,9 +394,9 @@ function Form({
     setTesting(true);
     try {
       const res = await testRpc({ larkCliPath: draft.larkCliPath.trim() || DEFAULT_SETTINGS.larkCliPath, larkProfile: draft.larkProfile.trim() });
-      setConnection({ ok: res.ok, message: res.message, userName: res.userName });
+      setConnection({ ok: res.ok, kind: res.kind, message: res.message, details: res.details, userName: res.userName });
     } catch (err) {
-      setConnection({ ok: false, message: err instanceof Error ? err.message : String(err), userName: "" });
+      setConnection({ ok: false, kind: "other", message: err instanceof Error ? err.message : String(err), details: [], userName: "" });
     } finally {
       setTesting(false);
     }
@@ -468,8 +485,17 @@ function Form({
                 <SettingsRow
                   label={connection.ok ? `已连接：${connection.userName || "飞书用户"}` : "连接异常"}
                   hint={connection.message}
-                  error={connection.ok ? null : "请先在终端用 lark-cli 完成用户态登录"}
+                  error={connection.ok ? null : connectionErrorHint(connection.kind, draft.larkProfile)}
                 />
+                {connection.ok || connection.details.length === 0 ? null : (
+                  <View style={{ paddingHorizontal: 14, paddingBottom: 12, gap: 4 }}>
+                    {connection.details.map((line, index) => (
+                      <Text key={`${index}-${line}`} style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                        {line}
+                      </Text>
+                    ))}
+                  </View>
+                )}
               </>
             ) : null}
           </SurfaceCard>

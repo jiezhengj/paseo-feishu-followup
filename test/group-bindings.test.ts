@@ -12,7 +12,7 @@ import type { LarkClient, ListChatMessagesInput } from "../server/lark-client.ts
 import { FeishuFollowupService } from "../server/service.ts";
 import { FeishuStore } from "../server/store.ts";
 import type { GroupBinding, InboxItem, StoredState } from "../shared/types.ts";
-import { followup, message, settings, tempDir } from "./helpers.ts";
+import { followup, larkIdentity, message, settings, tempDir } from "./helpers.ts";
 
 const NOW = 20_000_000_000;
 
@@ -125,15 +125,8 @@ async function harness(options: {
   const wakes: Array<{ agentId: string; text: string }> = [];
   const pulls: ListChatMessagesInput[] = [];
   const client = {
-    whoami: async () => ({
-      profile: "",
-      appId: "",
-      brand: "feishu",
-      identity: "user",
-      tokenStatus: "ready",
-      userName: "我",
-      openId: "ou_me",
-    }),
+    whoami: async () => larkIdentity({ userName: "我", openId: "ou_me" }),
+    autoIdentity: async () => larkIdentity({ identity: "bot" }),
     getChatInfo: async () => ({ chatMode: "", name: "", groupMessageType: "" }),
     getMessages: async () => [],
     listThreadMessages: async () => [],

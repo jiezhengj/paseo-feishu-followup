@@ -6,7 +6,7 @@ import { selectNewReplies } from "../server/followup-engine.ts";
 import type { LarkClient } from "../server/lark-client.ts";
 import { FeishuFollowupService, decideAutoFollow } from "../server/service.ts";
 import type { FeishuSettingsValues } from "../shared/settings.ts";
-import { followup, message, settings, tempDir } from "./helpers.ts";
+import { followup, larkIdentity, message, settings, tempDir } from "./helpers.ts";
 
 const NOW = Date.UTC(2026, 0, 5, 3, 0, 0);
 
@@ -35,15 +35,8 @@ interface ChatOptions {
 function fakeClient(options: ChatOptions = {}): LarkClient {
   const messages = options.messages ?? [message({ messageId: "om_seed", threadId: "" })];
   return {
-    whoami: async () => ({
-      profile: "",
-      appId: "",
-      brand: "feishu",
-      identity: "user",
-      tokenStatus: "ready",
-      userName: "我",
-      openId: "ou_me",
-    }),
+    whoami: async () => larkIdentity({ userName: "我", openId: "ou_me" }),
+    autoIdentity: async () => larkIdentity({ identity: "bot" }),
     getChatInfo: async () => {
       if (options.chatInfoThrows) throw new Error("boom");
       return {

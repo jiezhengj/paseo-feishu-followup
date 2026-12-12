@@ -8,7 +8,7 @@ import type { LarkClient } from "../server/lark-client.ts";
 import { FeishuFollowupService } from "../server/service.ts";
 import { FeishuStore } from "../server/store.ts";
 import type { InboxItem, StoredState } from "../shared/types.ts";
-import { followup, message, settings, tempDir } from "./helpers.ts";
+import { followup, larkIdentity, message, settings, tempDir } from "./helpers.ts";
 
 const NOW = 20_000_000_000;
 const HOUR = 3_600_000;
@@ -291,15 +291,8 @@ test("mute for 24 hours expires on its own, permanent mute does not", async () =
 
 function inboxClient(messages: ReturnType<typeof message>[]): LarkClient {
   return {
-    whoami: async () => ({
-      profile: "",
-      appId: "",
-      brand: "feishu",
-      identity: "user",
-      tokenStatus: "ready",
-      userName: "我",
-      openId: "ou_me",
-    }),
+    whoami: async () => larkIdentity({ userName: "我", openId: "ou_me" }),
+    autoIdentity: async () => larkIdentity({ identity: "bot" }),
     getChatInfo: async () => ({ chatMode: "", name: "", groupMessageType: "" }),
     getMessages: async () => [],
     listChatMessages: async () => [],
@@ -383,15 +376,8 @@ function lifecycleEngine(options: {
     getSettings: async () => settings(options.overrides),
     getClient: () =>
       ({
-        whoami: async () => ({
-          profile: "",
-          appId: "",
-          brand: "feishu",
-          identity: "user",
-          tokenStatus: "ready",
-          userName: "我",
-          openId: "ou_me",
-        }),
+        whoami: async () => larkIdentity({ userName: "我", openId: "ou_me" }),
+        autoIdentity: async () => larkIdentity({ identity: "bot" }),
         getChatInfo: async () => ({ chatMode: "", name: "", groupMessageType: "" }),
     getMessages: async () => [],
     listChatMessages: async () => [],

@@ -13,21 +13,14 @@ import {
 } from "../server/followup-engine.ts";
 import type { LarkClient } from "../server/lark-client.ts";
 import { FeishuStore } from "../server/store.ts";
-import { followup, message, settings, tempDir } from "./helpers.ts";
+import { followup, larkIdentity, message, settings, tempDir } from "./helpers.ts";
 
 const NOW = 10_000_000_000;
 
 function fakeClient(messages: Parameters<typeof selectNewReplies>[0]): LarkClient {
   return {
-    whoami: async () => ({
-      profile: "",
-      appId: "",
-      brand: "feishu",
-      identity: "user",
-      tokenStatus: "ready",
-      userName: "我",
-      openId: "ou_me",
-    }),
+    whoami: async () => larkIdentity({ userName: "我", openId: "ou_me" }),
+    autoIdentity: async () => larkIdentity({ identity: "bot" }),
     listChatMessages: async () => [...messages],
     listThreadMessages: async () => [...messages],
     getChatInfo: async () => ({ chatMode: "", name: "", groupMessageType: "" }),
@@ -267,15 +260,8 @@ test("thread follow-ups read the thread endpoint instead of the chat listing", a
       store,
       getSettings: async () => settings(),
       getClient: () => ({
-        whoami: async () => ({
-          profile: "",
-          appId: "",
-          brand: "feishu",
-          identity: "user",
-          tokenStatus: "ready",
-          userName: "我",
-          openId: "ou_me",
-        }),
+        whoami: async () => larkIdentity({ userName: "我", openId: "ou_me" }),
+    autoIdentity: async () => larkIdentity({ identity: "bot" }),
         listChatMessages: async () => {
           chatCalls += 1;
           return [];

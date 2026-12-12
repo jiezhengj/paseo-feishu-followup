@@ -3,10 +3,31 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_SETTINGS } from "../shared/settings.ts";
 import type { FeishuSettingsValues } from "../shared/settings.ts";
+import type { LarkIdentity } from "../server/lark-client.ts";
 import type { FeishuFollowup, RawLarkMessage } from "../shared/types.ts";
 
 export function settings(overrides: Partial<FeishuSettingsValues> = {}): FeishuSettingsValues {
   return { ...DEFAULT_SETTINGS, ...overrides };
+}
+
+/** A complete `whoami` identity; tests override only the fields they care about. */
+export function larkIdentity(overrides: Partial<LarkIdentity> = {}): LarkIdentity {
+  return {
+    profile: "",
+    appId: "",
+    brand: "feishu",
+    identity: "user",
+    tokenStatus: "ready",
+    userName: "",
+    openId: "",
+    available: true,
+    identitySource: "",
+    defaultAs: "",
+    message: "",
+    hint: "",
+    profileSource: "",
+    ...overrides,
+  };
 }
 
 export function message(overrides: Partial<RawLarkMessage> = {}): RawLarkMessage {
