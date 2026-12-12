@@ -1,171 +1,165 @@
-# 它能做什么
+# What it does
 
-飞书跟进与收件箱把飞书和 Lark 里两件容易漏掉的事接进 Paseo：
+Feishu Follow-up and Inbox brings two things that are easy to miss in Feishu and Lark into Paseo:
 
-- 你让 Agent 在某个群聊、私聊或话题里等回复时，插件会在新回复到达后自动唤醒原会话，Agent 不用一直轮询。
-- 平时收到的私聊和群里 @我 的消息会汇总到 Paseo 侧边栏的收件箱，可以标记已办、忽略，或者直接派给一个 Paseo 会话处理。
+- When you have an agent wait for a reply in a group chat, a direct message or a topic, the plugin wakes the originating session as soon as a new reply arrives, so the agent does not have to keep polling.
+- Direct messages and group mentions you receive are collected in an inbox in the Paseo sidebar, where you can mark them done, ignore them, or dispatch them to a Paseo session.
 
-插件自身只读取消息，不会替你发送、回复、撤回或删除任何飞书内容。只有在你把一个群显式设为允许直接回复时，被唤醒的 Agent 才可能按你的授权通过 `lark-cli` 回复该群。
+The plugin itself only reads messages. It never sends, replies to, recalls or deletes any Feishu content on your behalf. Only after you explicitly allow direct replies for a group may a woken agent reply to that group through `lark-cli`, under the authorization you granted.
 
-# 工作机制
+# How it works
 
-插件通过官方 `lark-cli` 的只读命令访问飞书，并且固定使用用户身份。它不注册机器人，不使用浏览器自动化，也不调用非官方协议。
+The plugin reaches Feishu through the read-only commands of the official `lark-cli`, always acting as the user identity. It registers no bot, uses no browser automation and calls no unofficial protocol.
 
-定向跟进可以由 Agent 主动创建，也会在 Agent 用官方 `lark-cli` 发出飞书消息后自动挂载。创建时插件记录当时的消息基线，之后按设定间隔检查同一会话或同一话题的新消息。命中新回复时，插件把回复摘要发到目标 Paseo 会话，并把已报告的消息 id 记下来，避免重复唤醒。自动化只认真实的发送命令（`+messages-send` 与 `+messages-reply`），`--dry-run` 不算发送，机器人身份发出的消息也不跟进；跟进只对真人的回复唤醒，机器人回复不会触发。
+A directed follow-up can be created by an agent explicitly, and is also attached automatically after an agent sends a Feishu message with the official `lark-cli`. On creation the plugin records the message baseline at that moment, then checks the same conversation or the same topic for new messages at the configured interval. When a new reply is found, the plugin sends a summary of it to the target Paseo session and records the message ids it has already reported, so nothing wakes the session twice. The automation only accepts real send commands (`+messages-send` and `+messages-reply`); `--dry-run` does not count as sending, and messages sent by a bot identity are not followed. A follow-up only wakes on replies from a person, so bot replies do not trigger it.
 
-收件箱独立运行，按另一个间隔搜索私聊消息和群里 @我 的消息。检索窗口与上一次检查有少量重叠，插件用消息 id 去重，所以重复运行不会产生重复条目。
+The inbox runs independently and searches direct messages and group mentions at another interval. Its search window overlaps the previous check slightly, and the plugin deduplicates by message id, so repeated runs do not create duplicate entries.
 
-两类数据都保存在本机的插件数据目录。状态文件和 Paseo 的其他本地数据一样，不会上传到任何服务器。
+Both kinds of data live in the plugin data directory on this machine. Like other local Paseo data, the state files are never uploaded to any server.
 
-# 前置配置
+# Setup
 
-需要先安装官方 `lark-cli`，并以用户身份完成一次登录。插件运行的是 `lark-cli` 的用户态命令，租户管理员的应用权限不能代替用户登录。
+Install the official `lark-cli` first and sign in once with your user identity. The plugin runs `lark-cli` user-mode commands, and app permissions granted by a tenant administrator are no substitute for a user sign-in.
 
-登录完成后，在 Paseo 的插件设置页确认三件事：
+Once signed in, confirm three things on the plugin settings page in Paseo:
 
-1. `lark-cli` 路径。默认是 `lark-cli`，如果它不在 PATH 里，填绝对路径。
-2. `lark-cli` 配置名称。留空表示不传 `--profile`，使用本机默认配置；只有你确实使用多个配置时才需要填写。
-3. 点击测试连接。插件会执行 `whoami`，显示当前用户名和 open_id，确认身份与登录状态。
+1. The `lark-cli` path. It defaults to `lark-cli`; if it is not on PATH, enter an absolute path.
+2. The `lark-cli` profile name. Leaving it empty means no `--profile` is passed and the machine default is used; fill it in only if you really use several profiles.
+3. Click test connection. The plugin runs `whoami` and shows the current user name and open_id to confirm the identity and the sign-in state.
 
-如果测试连接提示 token 未就绪，重新执行用户登录即可。
+If the test connection reports that the token is not ready, sign in as the user again.
 
-# 能力与开关
+# Settings
 
-## 定向跟进
+## Directed follow-up
 
-- 启用定向跟进：关闭后不再检查任何跟进，也不会有定时任务。
-- 检查间隔：15 秒到 3600 秒，默认 60 秒。只有存在进行中的跟进时才会真正发起请求。
-- 超时提醒：开启后，超过设定时长没有新回复，插件会向原会话提醒一次，并把这条跟进标记为已超时，不会反复提醒。
-- 超时时长：1 小时到 720 小时，默认 72 小时。
-- 空闲自动结单：默认关闭。开启后，收到过回复但静默超过设定时长，插件向原会话提醒一次，并把跟进标记为已结束。时长 1 小时到 720 小时，默认 24 小时。
-- 轮次上限：默认开启。累计唤醒达到设定轮次后，插件提醒原会话一次，并把跟进标记为已结束，提示需要时可以在面板恢复。轮次 1 到 200，默认 10。
-- 恢复跟进：已结束或已超时的跟进会保留在历史里，可以在卡片上点「恢复跟进」重新开始等待，计数与超时标记一并重置。
+- Enable directed follow-up: when off, no follow-up is checked and no scheduled task runs.
+- Check interval: 15 seconds to 3600 seconds, default 60 seconds. Requests are only made while a follow-up is active.
+- Timeout notice: when on, a follow-up that gets no new reply within the configured duration is reported once to the originating session and marked as timed out, and is not reported again.
+- Timeout duration: 1 hour to 720 hours, default 72 hours.
+- Auto-close when idle: off by default. When on, a follow-up that has received replies but stayed quiet longer than the configured duration is reported once to the originating session and marked as ended. Duration is 1 hour to 720 hours, default 24 hours.
+- Reply limit: on by default. Once the accumulated wake-ups reach the configured count, the plugin notifies the originating session once and marks the follow-up as ended, noting that it can be resumed from the panel if needed. Count is 1 to 200, default 10.
+- Resume a follow-up: ended or timed out follow-ups stay in the history. Click Resume follow-up on the card to start waiting again, which resets the count and the timeout flag with it.
 
-Agent 也可以直接调用四个工具：创建跟进、关闭跟进、列出跟进、查看收件箱。创建跟进时可以指定目标会话，不指定时默认回到发起调用的父级会话，子 Agent 场景下不会把提醒发错地方。
+An agent can also call four tools directly: create a follow-up, close a follow-up, list follow-ups, and read the inbox. When creating a follow-up the agent may name the target session; without one it defaults to the parent session that made the call, so notices do not land in the wrong place in sub-agent scenarios.
 
-唤醒提示词会写明当前跟进的目标，并提醒 Agent 在目标达成或对话自然收尾后调用关闭工具。是否结束由 Agent 判断，插件不会自行解释对话内容。
+The wake-up prompt states the goal of the current follow-up and reminds the agent to call the close tool once the goal is reached or the conversation has wound down. Whether to end is the agent's judgement; the plugin does not interpret the conversation itself.
 
-同一个会话或同一个话题同一时间只保留一条活跃跟进。目标会话相同时，再次登记只更新名称；目标会话不同时，旧跟进被标记为已结束并留在历史里，新跟进指向新会话，不会静默覆盖之前的记录。
+Only one active follow-up exists per conversation or per topic at a time. Registering again with the same target session only updates the name; with a different target session the old follow-up is marked as ended and kept in the history, and the new one points at the new session, so earlier records are never silently overwritten.
 
-### 自动跟进
-Agent 在会话里用官方 `lark-cli` 发出飞书消息后，插件会自动为该会话建立跟进，目标就是发起这次发送的 Paseo 会话，卡片上会标注「发消息后自动跟进」。
+### Automatic follow-up
 
-- 外发消息后自动跟进：默认开启。关闭后只有 Agent 显式调用 `watch_feishu_followup` 才建立跟进。
-- 群内发消息也跟进整个群：默认关闭。只在普通群里生效，开启后群里发出消息即跟进整个群聊。
-- 私聊：跟进整个私聊会话，名称取对方姓名。
-- 话题群：始终只跟进消息所在的那个话题，优先用发出的根消息 id 作为话题句柄；拿不到话题句柄时跳过，不会退化成跟进整个群。
-- 普通群：默认不自动跟进；开启「群内发消息也跟进整个群」后跟进整个群。如果消息明确回复在某个话题里，则只跟进那个话题，不受该开关限制。
-- 同一会话或话题已有活跃跟进时不重复建立，也不会抢走别的会话的跟进；已结束或已超时的跟进可以重新建立。
-- 首次识别到发送后会补全会话类型与名称，取不到时回退到消息里自带的信息。
+After an agent sends a Feishu message with the official `lark-cli` in a session, the plugin creates a follow-up for that session automatically, targeting the Paseo session that made the send. The card is labelled Auto follow-up after send.
 
-## 静默对话
+- Auto follow-up after send: on by default. When off, a follow-up is only created when an agent calls `watch_feishu_followup` explicitly.
+- Also follow the whole group when sending in a group: off by default. It applies to ordinary groups only; when on, sending a message in a group follows the whole group chat.
+- Direct message: follows the whole direct conversation, named after the other person.
+- Topic group: always follows only the topic the message was sent in, preferring the root message id as the topic handle. Without a topic handle it skips the follow-up rather than falling back to following the whole group.
+- Ordinary group: no automatic follow-up by default; once Also follow the whole group when sending in a group is on, the whole group is followed. If the message clearly replies in a topic, only that topic is followed, regardless of that switch.
+- No second follow-up is created while one is active for the same conversation or topic, and follow-ups of other sessions are never taken over; ended or timed out follow-ups can be created again.
+- After a send is first recognised the conversation type and name are filled in, falling back to the details carried in the message when they cannot be read.
 
-结束一条跟进只表示不再等待这次答复，对话仍按普通收件箱规则继续收集。如果某个群长期只产生噪音，可以单独静默它：
+## Silencing a conversation
 
-- 收件箱卡片上的「静默」可以选择 24 小时或永久静默。
-- 静默期间，该会话的消息不再进入收件箱，也不会触发自动分诊。
-- 24 小时静默到期后自动恢复收集；永久静默需要手动取消。
-- 设置页的「已静默对话」列出当前静默的会话与到期时间，可一键取消静默。
+Ending a follow-up only means this reply is no longer awaited; the conversation keeps being collected under the normal inbox rules. If a group only produces noise over time, it can be silenced on its own:
 
-静默只影响收件箱的收集，不会删除已落盘的条目，也不会影响仍然存在的活跃跟进。
+- Silence on the inbox card offers 24 hours or a permanent silence.
+- While silenced, messages from that conversation do not enter the inbox and do not trigger auto triage.
+- A 24 hour silence resumes collection automatically when it expires; a permanent silence has to be lifted by hand.
+- The Silenced conversations group on the settings page lists the currently silenced conversations with their expiry, and each can be lifted in one click.
 
-## 可视化标识
+Silencing only affects inbox collection; it deletes no stored entry and does not affect any follow-up that is still active.
 
-插件在 Paseo 的两个原生位置显示当前监听状态，不用打开插件页面也能看到：
+## Workspace bindings
 
-- 左侧工作区列表的微标：该工作区里有活跃跟进或已启用的群绑定时显示「飞书」或数量；同时存在多类监听时合并显示总数。连接异常或存在未处理的超时跟随时，微标变为警告色。
-- 会话输入框上方的胶囊：只统计归属当前会话的跟进与群绑定，显示「飞书跟进」或数量。点击胶囊可以查看每个对话的目标、回复次数与飞书链接，直接结束跟进或解除群绑定。
+When a group needs long-term follow-up, bind the group to a Paseo session, and the binding stays in place:
 
-没有任何监听时，这两处都不渲染，不会占用界面空间。
+- Triggers: wake the bound session on a group mention is on by default; wake the bound session for messages that do not mention you is off by default. The two switches are independent.
+- Reading a bound group: bound groups are always checked separately, so even with the global group activity switch off, new messages in that group are fetched according to the binding.
+- Full trace: messages in a bound group enter the inbox first and then wake the session. Entries that were delivered and handled record the session they went to, so they can be traced under Handled.
+- Reply mode: draft only by default, where the agent hands you a draft to confirm. Only when direct replies are allowed does the agent send content to the group through `lark-cli` under your authorization and report back in the session.
+- Trigger scope: a wake-up does not also trigger global auto triage, so the same message is not handled twice.
+- Management: a group message card in the inbox lets you bind, adjust or unbind directly. The Workspace bindings group on the settings page lists every binding, where each can be enabled, disabled, changed or removed.
+- After unbinding or disabling, the group returns to the ordinary inbox rules and no longer wakes any session.
 
-## 群长期绑定
+## Inbox
 
-如果某个群需要长期跟进，可以把群和一个 Paseo 会话绑定，绑定关系会一直保留：
+- Enable the inbox: when off, no messages are fetched.
+- Check interval: 30 seconds to 3600 seconds, default 180 seconds.
+- Include direct messages: whether one-to-one direct messages are collected.
+- Include group mentions: whether messages in groups that explicitly mention you are collected.
+- Include group messages that do not mention you: off by default. When on, ordinary group activity is also collected as low-priority entries that are recorded only and never trigger auto triage.
+- Group allowlist: optional. Enter group name keywords or group ids separated by commas or newlines. Empty means all groups are collected; when filled in, only matching groups are kept.
+- Filter bot messages: ignore messages sent by bots or apps.
+- Retention: 1 day to 90 days, default 7 days; expired entries are cleaned up when the state is read.
+- Auto triage: off by default. When on, each new high-priority message is handed once to a designated session or to a newly created triage session. Without a configured target it never fires and consumes no model quota.
+- Keep following up when dispatching: checked by default in the Dispatch to an existing session and Handle in a new session dialogs. When checked, the plugin creates an active follow-up for the conversation involved in the dispatch, pointing at the target session, so later replies wake that session without a manual registration. Unchecking it dispatches only this one message.
+- Follow-up baseline: a follow-up created by a dispatch anchors on the dispatched message; anything earlier in the conversation counts as read and only later replies wake the session. If reading the history fails, it falls back to the dispatched message as the sole baseline, so old messages are never pushed as new replies.
+- Manual triage: Triage to-dos with AI on the panel first uses the target from the settings; when none is configured it opens a picker right away so you can choose a session, an agent template, or a provider and model on the spot, without filling in ids on the settings page first.
+- Dedicated triage model: you can pick an agent template that already exists in Paseo, or name a provider and model separately, so the light to-do sorting runs on a cheaper model or one with more quota. This choice affects only the to-do triage itself and is unrelated to which project session the message is dispatched to afterwards.
 
-- 触发方式：群里 @我 时自动唤醒绑定会话，默认开启；群里未 @我 的消息也唤醒绑定会话，默认关闭。两个开关相互独立。
-- 绑定群的读取：绑定群始终单独检查，即使全局的群动态开关是关闭的，也会按绑定设置把该群的新消息取回来。
-- 完整留痕：绑定群的消息先进入收件箱，再唤醒会话。被唤醒并处理过的条目会记录投递到的会话，在「已处理」里可以追溯。
-- 回复模式：默认仅拟草稿，Agent 只把草稿交给你确认；只有选择允许直接回复时，Agent 才会按你的授权通过 `lark-cli` 向该群发送内容，并在会话里汇报。
-- 触发范围：自动唤醒后不再重复触发全局自动分诊，避免同一条消息被处理两次。
-- 管理：收件箱里群消息卡片上可以直接绑定、调整或解绑；设置页的「群长期绑定」分组列出所有绑定，可以启用、停用、修改或解除。
-- 解绑或停用后，该群回到普通收件箱规则，不会再自动唤醒任何会话。
+The inbox has three priority levels: direct messages are high, group mentions are normal, and group discussions that do not mention you are low. When one message appears both as a mention and in the ordinary group results, only the normal entry is kept, so it is neither duplicated nor downgraded. Messages already reported by an active follow-up do not enter the inbox again.
 
-## 收件箱
+The sidebar dot counts only pending high and normal messages. Low-priority group activity still enters the inbox and can be viewed separately under the Group activity filter, without turning the sidebar into a source of noise.
 
-- 启用收件箱：关闭后不再拉取任何消息。
-- 检查间隔：30 秒到 3600 秒，默认 180 秒。
-- 包含私聊：是否收集一对一的私聊消息。
-- 包含群里 @我：是否收集群里明确提到你的消息。
-- 包含群里未 @我 的消息：默认关闭。开启后额外收集普通群动态，作为低优先级条目，只做记录，不会触发自动分诊。
-- 群消息白名单：可选。填写群名关键词或群 id，用逗号或换行分隔。留空表示收集所有群，填写后只保留命中的群。
-- 过滤机器人消息：忽略由机器人或应用发送的消息。
-- 保留天数：1 天到 90 天，默认 7 天，过期条目在读取状态时清理。
-- 自动分诊：默认关闭。开启后，新到的高优消息会交给指定会话或新建的梳理会话处理一次。没有配置目标时不会自动触发，也不会消耗模型额度。
-- 派发时继续跟进：在「派给已有会话」与「新建会话处理」弹窗里默认勾选。勾选后，插件为本次派发涉及的会话建立指向目标会话的活跃跟进，后续回复会直接唤醒该会话，不需要再手动登记。取消勾选则只派发这一次消息。
-- 跟进基线：派发时建立的跟进以派发的这条消息为锚点，会话里比它更早的历史一律算已读，只有之后的新回复才会唤醒会话；读取历史失败时退回只以派发消息为基线，不会把旧消息当新回复推送。
-- 手动梳理：面板上的「AI 梳理待办」会先按设置里的目标执行；还没有配置时，直接弹出选择器，当场挑会话、智能体模板或提供方与模型，不需要先去设置页填写 ID。
-- 梳理专用模型：可以选择 Paseo 里已有的智能体模板，或单独指定提供方与模型，让轻量的待办整理走更便宜或额度更足的模型。这个选择只作用于待办整理本身，与之后把消息派给哪个项目会话继续处理完全无关。
+The inbox list is in reverse chronological order, with the newest message on top. Messages fetched in the same check share one timestamp, so they are ordered by the Feishu message time itself, which also puts the newer ones first within a batch.
 
-收件箱区分三级优先级：私聊为高优，群里 @我 为普通，群里未 @我 的讨论为低优。同一条消息同时出现在 @我 和普通群结果里时只保留普通这一条，不重复也不降级。已被活跃跟进报告过的消息不会重复进入收件箱。
+## Catch-up after offline time
 
-侧边栏的红点只统计待处理的高优与普通消息。低优群动态仍会进入收件箱，并在「群动态」筛选里单独查看，但不会把侧边栏变成噪音源。
+After Paseo has been closed or the computer asleep for a while and then reopened, the plugin can catch up on the messages it missed:
 
-收件箱列表按时间倒序，最新的消息在最上面。同一次检查拉回的一批消息时间戳相同，此时按飞书消息自身的时间排序，因此同一批里也是新的在上。
+- Catch up on startup: on by default. When off, reopening skips the gap and fetches no history.
+- Catch-up limit: 1 hour to 168 hours, default 24 hours; a longer gap is only caught up for the most recent part.
+- Catch-up scope: three separate switches for direct messages, group mentions and group activity, independent of the daily inbox switches.
 
-## 离线回捞
+Catch-up only runs when startup detects a clear time gap. Normal online polling still follows the inbox's own interval and scope.
 
-关闭 Paseo 或电脑休眠一段时间后重新打开，插件可以补回错过的消息：
+## Visible indicators in the UI
 
-- 启动时回捞：默认开启。关闭后重新打开时直接跳过这段空档，不补历史消息。
-- 回捞时间上限：1 小时到 168 小时，默认 24 小时，超过上限的缺口只回捞最近这一段。
-- 回捞范围：私聊、群里 @我、群动态三个开关分别控制，与收件箱的日常开关相互独立。
+The workspace list on the left and the area above the session input show native badges and a native pill, so you can see at a glance what is being watched:
 
-只有启动时判断出明显的时间缺口才会触发回捞。正常在线轮询仍按收件箱自己的间隔和范围执行。
+- Workspace list: when the workspace has active follow-ups or enabled workspace bindings, it shows `飞书` (Feishu) or `飞书 N`; with bindings only it shows `群绑 N`. Nothing is shown when there is nothing to watch.
+- Session input: if the current session has active follow-ups or workspace bindings, it shows `飞书跟进` (Feishu follow-up) or `飞书跟进 · N`. Opening it shows the target and reply count of each follow-up, the bound groups and their trigger policy, and lets you end a follow-up or remove a binding directly.
+- Colour: the success colour normally; when a follow-up has timed out unhandled or the connection is failing, the workspace badge switches to the warning colour.
 
-## 界面上的可视化标识
+With nothing being watched, neither is rendered, so no interface space is taken.
 
-左侧工作区列表和会话输入框上方会显示原生微标与胶囊，方便一眼看出哪里正在被监听：
+## Quiet hours
 
-- 工作区列表：当该工作区里有活跃跟进或已启用的群绑定时，显示「飞书」或「飞书 N」；只有群绑定时显示「群绑 N」。没有内容时不显示。
-- 会话输入框：当前会话如果有活跃跟进或群绑定，会显示「飞书跟进」或「飞书跟进 · N」。点开后可以看到每条跟进的目标与回复数、绑定的群与触发策略，并直接结束跟进或解除绑定。
-- 颜色：正常为成功色；出现超时未处理的跟进或连接异常时，工作区微标切换为警告色。
+- Enable quiet hours: pause inbox fetching during the configured window.
+- Start and end time: 24 hour clock, crossing midnight is supported, for example 22:00 to 09:00.
+- Pause follow-ups during quiet hours: off by default. When on, follow-up checks pause as well and resume automatically when the window ends.
 
-## 免打扰
+# What it reads
 
-- 启用免打扰：在设定时段内暂停收件箱拉取。
-- 开始与结束时间：24 小时制，支持跨午夜，例如 22:00 到 09:00。
-- 免打扰期间暂停跟进：默认关闭。开启后跟进检查也一起暂停，时段结束后自动恢复。
+The plugin reads only the following:
 
-# 读取范围
+- The identity of the signed-in user, used to tell your own messages apart.
+- Recent messages of the single conversation a follow-up watches, to decide whether there is a new reply.
+- Direct messages and group mentions from the recent time window, plus ordinary group activity once enabled in the settings, to fill the inbox.
+- Recent messages of bound groups, read separately according to the binding even when the global group activity switch is off.
+- On startup, when a clear time gap exists, the same three kinds of messages within that window, limited by the configured catch-up cap.
+- Optionally the read state of messages. When that interface is unavailable the plugin skips it, without affecting other features.
 
-插件只读取以下内容：
+The plugin does not read contacts, calendars, documents, cloud drive or any other data unrelated to messages.
 
-- 当前登录用户的身份信息，用于区分自己发送的消息。
-- 跟进所在的单个会话最近的消息，用于判断是否有新回复。
-- 最近时间窗内的私聊消息、群里 @我 的消息，以及按设置开启后的普通群动态，用于填充收件箱。
-- 已绑定群的最近消息，即使全局群动态开关关闭，也会按绑定设置单独读取。
-- 启动时若存在明显时间缺口，只按设置的回捞上限读取这一段范围内的上述三类消息。
-- 可选的消息已读状态。该接口不可用时插件会跳过，不影响其他功能。
+# Privacy and data
 
-插件不读取通讯录、日历、文档、云盘或其他与消息无关的数据。
+- All follow-ups, inbox entries, cursors, seen message ids and the silenced conversation list are stored in Paseo's plugin data directory on this machine, with file permissions that only the current user can read and write.
+- When waking a session, the plugin writes the sender's display name and a summary of the message body into the prompt. That content enters the corresponding Paseo session and follows that session's own model and logging policy.
+- Plugin logs record only troubleshooting information such as conversation ids and error causes, never full message bodies.
+- The plugin sends no Feishu messages, so it never replies to anyone in your name.
 
-# 隐私与数据
+# Limitations
 
-- 所有跟进、收件箱条目、游标、已见消息 id 和静默对话列表都保存在本机 Paseo 的插件数据目录，文件权限为仅当前用户可读写。
-- 唤醒会话时，插件把回复发送者的显示名和消息正文摘要写进提示词。这些内容会进入对应的 Paseo 会话，遵循该会话自己的模型与日志策略。
-- 插件日志只记录会话 id、错误原因等排障信息，不记录完整消息正文。
-- 插件不发送飞书消息，因此不会以你的名义回复任何人。
-
-# 限制
-
-- 需要本机安装 `lark-cli` 并保持用户登录有效。登录过期后，跟进与收件箱都会停止更新，测试连接会给出提示。
-- 只覆盖官方 `lark-cli` 暴露的检索能力。超出检索窗口的历史消息不会补录。
-- 收件箱默认只覆盖私聊与群里 @你 的消息。普通群动态需要手动开启，并且可以用白名单收窄范围。
-- 离线回捞受时间上限约束，超过上限的历史消息不会补录。
-- 自动分诊只做一次轻量梳理，不会替你在飞书里回复。
-- 空闲结单与轮次上限依赖插件记录的回复时间与唤醒次数，不分析消息语义；判断是否该结束时仍以 Agent 的结论为准。
-- 静默按会话生效，不能按单条消息或单个话题静默。静默同样会暂停该群的绑定触发。
-- 群绑定按群生效，不区分话题；同一个群只能绑定一个会话。
-- 允许直接回复是一种授权选择，插件本身仍不代发消息，实际发送取决于被唤醒 Agent 的调用。
-- 待办梳理使用的模板或模型只决定由谁来整理这批消息，派发目标仍然由每次操作时选择的会话或工作区决定。
-- 手动梳理和自动分诊都只读取插件已落盘的收件箱条目，不会额外扩大飞书读取范围。
+- `lark-cli` must be installed on this machine and the user sign-in must stay valid. Once it expires, follow-ups and the inbox stop updating, and test connection reports it.
+- It covers only the search capabilities the official `lark-cli` exposes. History beyond the search window is not backfilled.
+- By default the inbox covers only direct messages and group mentions. Ordinary group activity has to be enabled by hand and can be narrowed with the allowlist.
+- Catch-up is bounded by the time limit; history beyond it is not backfilled.
+- Auto triage does a single light pass and never replies for you in Feishu.
+- Idle closing and the reply limit rely on the reply times and wake-up counts recorded by the plugin; they do not analyse message meaning. Whether a follow-up should end remains the agent's call.
+- Silencing works per conversation, not per message or per topic. Silencing also suspends the binding triggers of that group.
+- A workspace binding applies to a whole group and ignores topics; each group can be bound to only one session.
+- Allowing direct replies is an authorization choice; the plugin still sends nothing itself, and actual sending depends on the woken agent's call.
+- The template or model used for to-do triage only decides who sorts these messages; the dispatch target is still the session or workspace chosen at each operation.
+- Manual triage and auto triage read only the inbox entries already stored by the plugin and never widen the Feishu read scope.
