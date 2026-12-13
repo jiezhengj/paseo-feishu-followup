@@ -20,6 +20,7 @@ const CMD_PATH = `${NPM_DIR}\\lark-cli.cmd`;
 const EXE_PATH = `${NPM_DIR}\\lark-cli.exe`;
 const NODE = "C:\\Program Files\\nodejs\\node.exe";
 const RUN_JS = "node_modules\\@larksuite\\cli\\scripts\\run.js";
+const NATIVE_EXE = `${NPM_DIR}\\node_modules\\@larksuite\\cli\\bin\\lark-cli.exe`;
 
 /** A trimmed version of the cmd-shim npm writes for `lark-cli`. */
 function cmdShim(placeholder = "%dp0%"): string {
@@ -79,6 +80,20 @@ test("win32 runs an npm .cmd shim through node when only the shim exists", () =>
   assert.equal(windowsPath.isAbsolute(script), true);
   assert.ok(script.includes(RUN_JS), `script: ${script}`);
   assert.equal(script.endsWith(`\\${RUN_JS}`), true);
+});
+
+test("win32 prefers the package's native lark-cli.exe over node + run.js", () => {
+  const files = fakeFiles({ [CMD_PATH]: CMD_SHIM, [NATIVE_EXE]: "" });
+  const invocation = resolveLarkInvocation("lark-cli", {
+    platform: "win32",
+    env: WIN_ENV,
+    execPath: NODE,
+    ...files,
+  });
+
+  assert.equal(invocation.command, NATIVE_EXE);
+  assert.deepEqual(invocation.prefixArgs, []);
+  assert.equal(invocation.resolvedPath, NATIVE_EXE);
 });
 
 test("win32 prefers a real .exe over the .cmd shim", () => {
@@ -182,16 +197,20 @@ test("posix keeps the configured command as-is", () => {
   assert.deepEqual(explicit.argv, ["--as", "user", "whoami"]);
 });
 
-test("the execFile runner spawns node plus the shim script on win32", async () => {
+test("the execFile runner spawns node plus the shim script on win32 with windowsHide", async () => {
   const files = fakeFiles({ [CMD_PATH]: CMD_SHIM });
-  const spawned: Array<{ command: string; args: readonly string[] }> = [];
+  const spawned: Array<{
+    command: string;
+    args: readonly string[];
+    options: Record<string, unknown>;
+  }> = [];
   const fakeExecFile = ((
     command: string,
     args: readonly string[],
-    _options: unknown,
+    options: Record<string, unknown>,
     callback: (error: Error | null, stdout: string, stderr: string) => void,
   ) => {
-    spawned.push({ command, args: [...args] });
+    spawned.push({ command, args: [...args], options });
     callback(null, '{"ok":true}', "");
     return undefined;
   }) as unknown as typeof execFile;
@@ -213,9 +232,49 @@ test("the execFile runner spawns node plus the shim script on win32", async () =
   const call = spawned[0];
   assert.ok(call);
   assert.equal(call.command, NODE);
+  assert.equal(call.options.windowsHide, true);
   const script = call.args[0] ?? "";
   assert.match(script, /run\.js$/);
   assert.deepEqual(call.args.slice(1), ["--as", "user", "whoami", "--json"]);
+});
+
+test("the execFile runner spawns the native lark-cli.exe directly with windowsHide when present", async () => {
+  const files = fakeFiles({ [CMD_PATH]: CMD_SHIM, [NATIVE_EXE]: "" });
+  const spawned: Array<{
+    command: string;
+    args: readonly string[];
+    options: Record<string, unknown>;
+  }> = [];
+  const fakeExecFile = ((
+    command: string,
+    args: readonly string[],
+    options: Record<string, unknown>,
+    callback: (error: Error | null, stdout: string, stderr: string) => void,
+  ) => {
+    spawned.push({ command, args: [...args], options });
+    callback(null, '{"ok":true}', "");
+    return undefined;
+  }) as unknown as typeof execFile;
+
+  const runner = createExecFileRunner({
+    platform: "win32",
+    env: WIN_ENV,
+    execPath: NODE,
+    execFileFn: fakeExecFile,
+    ...files,
+  });
+
+  const result = await runner("lark-cli", ["--as", "user", "whoami", "--json"], {
+    timeoutMs: 5_000,
+  });
+
+  assert.equal(result.stdout, '{"ok":true}');
+  assert.equal(spawned.length, 1);
+  const call = spawned[0];
+  assert.ok(call);
+  assert.equal(call.command, NATIVE_EXE);
+  assert.equal(call.options.windowsHide, true);
+  assert.deepEqual(call.args, ["--as", "user", "whoami", "--json"]);
 });
 
 test("the runner surfaces an unresolvable Windows path as LarkCommandError", async () => {

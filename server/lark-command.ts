@@ -121,6 +121,22 @@ function scriptFromShim(
 }
 
 /**
+ * `@larksuite/cli`'s `scripts/run.js` spawns `../bin/lark-cli.exe` via
+ * `execFileSync` without `windowsHide: true`, which flashes a console window
+ * on every poll from a windowless daemon. When that sibling binary exists,
+ * invoke it directly instead of going through `node + run.js`.
+ */
+function nativeBinaryForScript(
+  scriptPath: string,
+  fileExists: (path: string) => boolean,
+): string | null {
+  const candidate = windowsPath.normalize(
+    windowsPath.join(windowsPath.dirname(scriptPath), "..", "bin", "lark-cli.exe"),
+  );
+  return fileExists(candidate) ? candidate : null;
+}
+
+/**
  * Resolves the configured CLI path into an executable plus fixed leading args.
  * Throws `LarkCommandError` with an actionable message when Windows resolution fails.
  */
@@ -167,6 +183,14 @@ export function resolveLarkInvocation(
           "请把「lark-cli 路径」改成 lark-cli.exe 或该 .cmd 的完整路径",
         "unresolvable_shim",
       );
+    }
+    const nativeBin = nativeBinaryForScript(script, fileExists);
+    if (nativeBin) {
+      return {
+        command: nativeBin,
+        prefixArgs: [],
+        resolvedPath: nativeBin,
+      };
     }
     return {
       command: options.execPath ?? process.execPath,

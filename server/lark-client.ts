@@ -78,7 +78,12 @@ export function createExecFileRunner(options: ExecFileRunnerOptions = {}): LarkR
       spawnFile(
         invocation.command,
         [...invocation.prefixArgs, ...args],
-        { timeout: callOptions.timeoutMs, maxBuffer: 16 * 1024 * 1024, encoding: "utf8" },
+        {
+          timeout: callOptions.timeoutMs,
+          maxBuffer: 16 * 1024 * 1024,
+          encoding: "utf8",
+          windowsHide: true,
+        },
         (error, stdout, stderr) => {
           if (error) {
             const original = error as NodeJS.ErrnoException & { killed?: boolean };

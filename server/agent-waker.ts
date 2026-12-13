@@ -10,7 +10,7 @@ function defaultRunner(command: string, args: readonly string[]): Promise<{ stdo
     execFile(
       command,
       [...args],
-      { timeout: 20_000, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" },
+      { timeout: 20_000, maxBuffer: 4 * 1024 * 1024, encoding: "utf8", windowsHide: true },
       (error, stdout) => {
         if (error) {
           reject(error);
