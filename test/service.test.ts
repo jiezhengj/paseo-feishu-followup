@@ -3,7 +3,11 @@ import { join } from "node:path";
 import test from "node:test";
 import { FeishuFollowupService } from "../server/service.ts";
 import type { PaseoApiLike } from "../server/agent-waker.ts";
-import { settings, tempDir } from "./helpers.ts";
+import {
+  settings,
+  stubSpawn,
+  tempDir,
+} from "./helpers.ts";
 
 const NOW = Date.UTC(2026, 0, 5, 3, 0, 0);
 
@@ -37,6 +41,7 @@ async function buildService(
   const wakes: Array<{ agentId: string; text: string }> = [];
   const service = new FeishuFollowupService({
     stateFile: join(dir, "state.json"),
+    spawnFn: stubSpawn(),
     getSettings: async () => settings(overrides),
     getPaseo: () => fakePaseo(wakes),
     log: () => undefined,

@@ -17,7 +17,16 @@ import {
 } from "../server/lark-client.ts";
 import { FeishuFollowupService } from "../server/service.ts";
 import { createEmptyApiMetrics, FeishuStore } from "../server/store.ts";
-import { followup, larkIdentity, message, settings, tempDir } from "./helpers.ts";
+import type { FeishuSettingsValues } from "../shared/settings.ts";
+import type { GroupBinding, StoredState } from "../shared/types.ts";
+import {
+  followup,
+  larkIdentity,
+  message,
+  settings,
+  stubSpawn,
+  tempDir,
+} from "./helpers.ts";
 
 const NOW = Date.UTC(2026, 11, 14, 10, 0, 0);
 const MIN = 60_000;
@@ -415,6 +424,7 @@ test("service.watch reuses 24h chatCache and marks botBacked when app bot is in 
   try {
     const service = new FeishuFollowupService({
       stateFile: join(dir, "state.json"),
+      spawnFn: stubSpawn(),
       getSettings: async () => settings(),
       getPaseo: () => null,
       createClient: () =>
@@ -457,3 +467,234 @@ test("FEISHU_SYSTEM_PROMPT includes quota-saving discipline for agent lark-cli c
   assert.match(FEISHU_SYSTEM_PROMPT, /Webhook/);
 });
 
+
+/** Minimal enabled group binding used by the unbound-inbox regression tests. */
+function groupBinding(overrides: Partial<GroupBinding> = {}): GroupBinding {
+  return {
+    id: "binding_1",
+    chatId: "oc_bound",
+    chatName: "绑定群",
+    targetAgentId: "agent_bound",
+    enabled: true,
+    triggerOnMention: true,
+    triggerOnAllMessages: false,
+    replyMode: "draft_only",
+    createdAt: NOW - HOUR,
+    updatedAt: NOW - HOUR,
+    lastTriggeredAt: null,
+    triggerCount: 0,
+    ...overrides,
+  };
+}
+
+async function botEngineHarness(
+  overrides: Partial<FeishuSettingsValues> = {},
+  seed: (draft: StoredState) => void = () => undefined,
+): Promise<{
+  store: FeishuStore;
+  engine: BotEventEngine;
+  wakes: Array<{ agentId: string; text: string }>;
+  cleanup: () => Promise<void>;
+}> {
+  const { dir, cleanup } = await tempDir();
+  const wakes: Array<{ agentId: string; text: string }> = [];
+  const store = new FeishuStore(join(dir, "state.json"), () => NOW);
+  await store.load();
+  await store.update((draft) => {
+    draft.meta.myOpenId = "ou_me";
+    seed(draft);
+  });
+  const engine = new BotEventEngine({
+    store,
+    getSettings: async () => settings(overrides),
+    wake: async (agentId, text) => {
+      wakes.push({ agentId, text });
+    },
+    log: () => undefined,
+    now: () => NOW,
+  });
+  return { store, engine, wakes, cleanup };
+}
+
+function mentionEvent(messageId: string, chatId: string, extra: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    message_id: messageId,
+    chat_id: chatId,
+    chat_type: "group",
+    sender_id: "ou_peer",
+    sender_type: "user",
+    content: "@我 帮忙看下",
+    mentions: [{ id: "ou_me", key: "@_user_1" }],
+    ...extra,
+  });
+}
+
+function plainEvent(messageId: string, chatId: string, extra: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    message_id: messageId,
+    chat_id: chatId,
+    chat_type: "group",
+    sender_id: "ou_peer",
+    sender_type: "user",
+    content: "群里随便聊聊",
+    ...extra,
+  });
+}
+
+test("unbound group mentions reach the inbox with zero bindings, zero wakes and zero API calls", async () => {
+  const h = await botEngineHarness();
+  try {
+    const delivered = await h.engine.handleEventLine(mentionEvent("om_free_at", "oc_free_group"));
+
+    assert.equal(delivered, true);
+    assert.equal(h.wakes.length, 0);
+
+    const items = h.store.snapshot().inboxItems;
+    assert.equal(items.length, 1);
+    assert.equal(items[0]?.messageId, "om_free_at");
+    assert.equal(items[0]?.chatId, "oc_free_group");
+    assert.equal(items[0]?.priority, "medium");
+    assert.equal(items[0]?.isMention, true);
+    assert.equal(items[0]?.dispatchedAt, null);
+    assert.equal(items[0]?.dispatchedAgentId, "");
+    assert.deepEqual(h.store.snapshot().seenMessageIds, ["om_free_at"]);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("plain group traffic only enters the inbox when the group toggle and allowlist allow it", async () => {
+  const off = await botEngineHarness();
+  try {
+    assert.equal(await off.engine.handleEventLine(plainEvent("om_plain_off", "oc_free_group")), false);
+    assert.equal(off.store.snapshot().inboxItems.length, 0);
+  } finally {
+    await off.cleanup();
+  }
+
+  const allowlistMiss = await botEngineHarness({
+    inboxIncludeGroupMessages: true,
+    inboxGroupAllowlist: "别的群",
+  });
+  try {
+    assert.equal(
+      await allowlistMiss.engine.handleEventLine(plainEvent("om_plain_miss", "oc_free_group", { chat_name: "闲聊群" })),
+      false,
+    );
+    assert.equal(allowlistMiss.store.snapshot().inboxItems.length, 0);
+  } finally {
+    await allowlistMiss.cleanup();
+  }
+
+  const allowed = await botEngineHarness({
+    inboxIncludeGroupMessages: true,
+    inboxGroupAllowlist: "闲聊群",
+  });
+  try {
+    const delivered = await allowed.engine.handleEventLine(
+      plainEvent("om_plain_in", "oc_free_group", { chat_name: "闲聊群" }),
+    );
+    assert.equal(delivered, true);
+    const items = allowed.store.snapshot().inboxItems;
+    assert.equal(items.length, 1);
+    assert.equal(items[0]?.priority, "low");
+    assert.equal(items[0]?.isMention, false);
+  } finally {
+    await allowed.cleanup();
+  }
+});
+
+test("chat cache name is used for the inbox card without any Feishu API call", async () => {
+  const h = await botEngineHarness({}, (draft) => {
+    draft.chatCache.oc_free_group = {
+      name: "缓存群名",
+      chatMode: "group",
+      groupMessageType: "chat",
+      cachedAt: NOW - HOUR,
+    };
+  });
+  try {
+    await h.engine.handleEventLine(mentionEvent("om_cached", "oc_free_group"));
+    assert.equal(h.store.snapshot().inboxItems[0]?.chatName, "缓存群名");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("muted chats, self messages, quiet hours and followup-consumed messages never auto-fill the inbox", async () => {
+  const muted = await botEngineHarness({}, (draft) => {
+    draft.mutedChats = [
+      { chatId: "oc_free_group", chatName: "免打扰群", mutedAt: NOW - HOUR, expiresAt: NOW + HOUR },
+    ];
+  });
+  try {
+    assert.equal(await muted.engine.handleEventLine(mentionEvent("om_muted", "oc_free_group")), false);
+    assert.equal(muted.store.snapshot().inboxItems.length, 0);
+  } finally {
+    await muted.cleanup();
+  }
+
+  const self = await botEngineHarness();
+  try {
+    assert.equal(
+      await self.engine.handleEventLine(mentionEvent("om_self", "oc_free_group", { sender_id: "ou_me" })),
+      false,
+    );
+    assert.equal(self.store.snapshot().inboxItems.length, 0);
+  } finally {
+    await self.cleanup();
+  }
+
+  const quiet = await botEngineHarness({
+    quietHoursEnabled: true,
+    quietHoursStart: "00:00",
+    quietHoursEnd: "23:59",
+  });
+  try {
+    assert.equal(await quiet.engine.handleEventLine(mentionEvent("om_quiet", "oc_free_group")), false);
+    assert.equal(quiet.store.snapshot().inboxItems.length, 0);
+  } finally {
+    await quiet.cleanup();
+  }
+
+  const consumed = await botEngineHarness({}, (draft) => {
+    draft.followups = [
+      followup({
+        id: "f_active",
+        chatId: "oc_free_group",
+        baselineMessageIds: ["om_consumed"],
+        status: "active",
+      }),
+    ];
+  });
+  try {
+    assert.equal(
+      await consumed.engine.handleEventLine(mentionEvent("om_consumed", "oc_free_group")),
+      false,
+    );
+    assert.equal(consumed.store.snapshot().inboxItems.length, 0);
+  } finally {
+    await consumed.cleanup();
+  }
+});
+
+test("a matching binding never produces a duplicate inbox card", async () => {
+  const h = await botEngineHarness({}, (draft) => {
+    draft.groupBindings = [groupBinding({ chatId: "oc_bound", triggerOnAllMessages: true })];
+  });
+  try {
+    assert.equal(await h.engine.handleEventLine(plainEvent("om_bound_once", "oc_bound")), true);
+    assert.equal(h.wakes.length, 1);
+
+    // Replaying the same event must not add a second card nor wake twice.
+    assert.equal(await h.engine.handleEventLine(plainEvent("om_bound_once", "oc_bound")), false);
+    assert.equal(h.wakes.length, 1);
+
+    const items = h.store.snapshot().inboxItems;
+    assert.equal(items.filter((item) => item.messageId === "om_bound_once").length, 1);
+    assert.equal(items[0]?.dispatchedAgentId, "agent_bound");
+    assert.equal(h.store.snapshot().groupBindings[0]?.triggerCount, 1);
+  } finally {
+    await h.cleanup();
+  }
+});

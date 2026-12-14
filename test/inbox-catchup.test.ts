@@ -14,7 +14,13 @@ import type { LarkClient } from "../server/lark-client.ts";
 import { FeishuFollowupService } from "../server/service.ts";
 import { FeishuStore } from "../server/store.ts";
 import type { InboxItem } from "../shared/types.ts";
-import { larkIdentity, message, settings, tempDir } from "./helpers.ts";
+import {
+  larkIdentity,
+  message,
+  settings,
+  stubSpawn,
+  tempDir,
+} from "./helpers.ts";
 
 const NOW = 20_000_000_000;
 const HOUR = 3_600_000;
@@ -319,6 +325,7 @@ test("sidebar badge counts high and medium but not low", async () => {
     });
     const service = new FeishuFollowupService({
       stateFile: join(dir, "state.json"),
+      spawnFn: stubSpawn(),
       getSettings: async () => settings(),
       getPaseo: () => null,
       log: () => undefined,

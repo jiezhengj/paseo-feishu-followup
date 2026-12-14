@@ -6,7 +6,12 @@ import type { LarkClient, LarkRunner } from "../server/lark-client.ts";
 import { LarkCommandError } from "../server/lark-command.ts";
 import { FeishuFollowupService } from "../server/service.ts";
 import type { FeishuSettingsValues } from "../shared/settings.ts";
-import { larkIdentity, settings, tempDir } from "./helpers.ts";
+import {
+  larkIdentity,
+  settings,
+  stubSpawn,
+  tempDir,
+} from "./helpers.ts";
 
 const NOW = 20_000_000_000;
 
@@ -24,6 +29,7 @@ async function connectionFixture(
   const { dir, cleanup } = await tempDir();
   const service = new FeishuFollowupService({
     stateFile: join(dir, "state.json"),
+    spawnFn: stubSpawn(),
     getSettings: async () => settings(overrides),
     getPaseo: () => null,
     log: () => undefined,

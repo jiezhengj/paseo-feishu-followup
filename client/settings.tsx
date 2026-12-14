@@ -533,7 +533,7 @@ function Form({
                 <>
                   <Hairline theme={theme} />
                   <SettingsRow
-                    label="群绑定机器人事件流（0 额度）"
+                    label="机器人事件流（0 额度）"
                     hint={botEvents.message}
                   >
                     <Text
@@ -643,7 +643,7 @@ function Form({
           <SurfaceCard theme={theme}>
             <SettingsSwitch
               label="启用常驻收件箱"
-              hint="将私聊与群 @我 聚合到 Paseo 侧边栏，仅保存在本机"
+              hint="将私聊与群 @我 聚合到 Paseo 侧边栏，仅保存在本机。把飞书应用机器人拉进群即可自动以 0 API 额度接收群内 @我（开启「群消息」后也含未 @ 的群消息）到收件箱，无需逐个群绑定。"
               value={draft.inboxEnabled}
               onValueChange={(value) => updateImmediate({ inboxEnabled: value })}
             />
@@ -875,7 +875,7 @@ function Form({
 
       {activeTab === "bindings" ? (
         <View style={{ gap: 14 }}>
-          <SettingsSection title="群长期绑定" info="将特定飞书群长期绑定到某个 Paseo 会话。符合条件的消息进收件箱的同时自动唤醒该会话。">
+          <SettingsSection title="群长期绑定" info="群绑定仅用于把某个群固定自动唤醒某个特定的 Paseo 会话。仅收进收件箱不必绑定：把机器人拉进群就会自动以 0 额度收群内 @我 与群消息。绑定群的消息会同时进收件箱并唤醒该会话。">
             <SettingsCard>
               {bindings.length === 0 ? (
                 <SettingsRow label="还没有群绑定" hint="可在收件箱卡片上点「群绑定」，或点击下方新增" />

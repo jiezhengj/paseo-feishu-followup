@@ -8,7 +8,14 @@ import type { LarkClient } from "../server/lark-client.ts";
 import { FeishuFollowupService } from "../server/service.ts";
 import { FeishuStore } from "../server/store.ts";
 import type { InboxItem, StoredState } from "../shared/types.ts";
-import { followup, larkIdentity, message, settings, tempDir } from "./helpers.ts";
+import {
+  followup,
+  larkIdentity,
+  message,
+  settings,
+  stubSpawn,
+  tempDir,
+} from "./helpers.ts";
 
 const NOW = 20_000_000_000;
 const HOUR = 3_600_000;
@@ -49,6 +56,7 @@ async function serviceFixture(
   const wakes: Array<{ agentId: string; text: string }> = [];
   const service = new FeishuFollowupService({
     stateFile: join(dir, "state.json"),
+    spawnFn: stubSpawn(),
     getSettings: async () => settings(),
     getPaseo: () =>
       ({
@@ -258,6 +266,7 @@ test("mute for 24 hours expires on its own, permanent mute does not", async () =
   try {
     const service = new FeishuFollowupService({
       stateFile: join(dir, "state.json"),
+      spawnFn: stubSpawn(),
       getSettings: async () => settings(),
       getPaseo: () => null,
       log: () => undefined,

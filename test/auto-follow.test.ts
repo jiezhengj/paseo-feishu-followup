@@ -6,7 +6,14 @@ import { selectNewReplies } from "../server/followup-engine.ts";
 import type { LarkClient } from "../server/lark-client.ts";
 import { FeishuFollowupService, decideAutoFollow } from "../server/service.ts";
 import type { FeishuSettingsValues } from "../shared/settings.ts";
-import { followup, larkIdentity, message, settings, tempDir } from "./helpers.ts";
+import {
+  followup,
+  larkIdentity,
+  message,
+  settings,
+  stubSpawn,
+  tempDir,
+} from "./helpers.ts";
 
 const NOW = Date.UTC(2026, 0, 5, 3, 0, 0);
 
@@ -59,6 +66,7 @@ async function buildService(
   const { dir, cleanup } = await tempDir();
   const service = new FeishuFollowupService({
     stateFile: join(dir, "state.json"),
+    spawnFn: stubSpawn(),
     getSettings: async () => settings(),
     getPaseo: () => noopPaseo(),
     createClient: () => client,
@@ -193,6 +201,7 @@ test("autoWatch hands the follow-up over to a different session", async () => {
   const { dir, cleanup } = await tempDir();
   const service = new FeishuFollowupService({
     stateFile: join(dir, "state.json"),
+    spawnFn: stubSpawn(),
     getSettings: async () => settings(),
     getPaseo: () => noopPaseo(),
     createClient: () => fakeClient({ chatMode: "p2p" }),

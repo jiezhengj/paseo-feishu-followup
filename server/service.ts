@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { spawn } from "node:child_process";
 import { DEFAULT_SETTINGS, type FeishuSettingsValues } from "../shared/settings.ts";
 import type {
   ApiCallSource,
@@ -213,6 +214,8 @@ export interface ServiceDeps {
   now?: () => number;
   /** Overridable so tests can exercise follow-up bookkeeping without lark-cli. */
   createClient?: (config: LarkClientConfig) => LarkClient;
+  /** Overridable so tests never spawn a real `lark-cli` event consumer. */
+  spawnFn?: typeof spawn;
 }
 
 /** Where an outbound message should be followed, and why it was skipped. */
@@ -345,6 +348,7 @@ export class FeishuFollowupService {
       wake: (agentId, text) => this.waker.wake(agentId, text),
       log: deps.log,
       now: this.now,
+      spawnFn: deps.spawnFn,
     });
   }
 

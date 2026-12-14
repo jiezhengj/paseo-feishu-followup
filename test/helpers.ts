@@ -1,5 +1,8 @@
+import type { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { PassThrough } from "node:stream";
 import { join } from "node:path";
 import { DEFAULT_SETTINGS } from "../shared/settings.ts";
 import type { FeishuSettingsValues } from "../shared/settings.ts";
@@ -83,4 +86,27 @@ export async function tempDir(prefix = "paseo-feishu-test-"): Promise<{
     dir,
     cleanup: () => rm(dir, { recursive: true, force: true }),
   };
+}
+
+/**
+ * A `spawn` stand-in for tests: returns an inert child that immediately
+ * announces readiness, so the bot event engine never launches a real
+ * `lark-cli event consume` subprocess from a unit test.
+ */
+export function stubSpawn(): typeof spawn {
+  const fn = () => {
+    const child = new EventEmitter() as EventEmitter & {
+      stdout: PassThrough;
+      stderr: PassThrough;
+      stdin: PassThrough;
+      kill: (signal?: string) => boolean;
+    };
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = new PassThrough();
+    child.kill = () => true;
+    queueMicrotask(() => child.stderr.write("[event] ready\n"));
+    return child;
+  };
+  return fn as unknown as typeof spawn;
 }

@@ -1120,7 +1120,7 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
           今日 API：{state.apiMetrics.todayTotal} 次（收件箱 {state.apiMetrics.bySource.inbox} · 跟进 {state.apiMetrics.bySource.followup}）
         </Text>
-        {state.groupBindings.some((item) => item.enabled) ? (
+        {state.botEvents.status !== "idle" ? (
           <Text
             style={{
               color:
@@ -1132,7 +1132,7 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
               fontSize: 11,
             }}
           >
-            群事件流：{state.botEvents.status === "ready" ? "在线（0 额度）" : state.botEvents.message}
+            事件流：{state.botEvents.status === "ready" ? "在线（0 额度）" : state.botEvents.message}
           </Text>
         ) : null}
       </View>

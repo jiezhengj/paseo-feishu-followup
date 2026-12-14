@@ -9,10 +9,13 @@ import {
   bindingShouldTrigger,
   buildBindingWakePrompt,
   isBotMessage,
+  parseGroupAllowlist,
+  selectInboxCandidates,
   toInboxItem,
 } from "./inbox-engine.ts";
 import { normalizeChatKind } from "./lark-client.ts";
 import { resolveLarkInvocation } from "./lark-command.ts";
+import { isQuietHours } from "./quiet-hours.ts";
 import { pruneMutedChats, type FeishuStore } from "./store.ts";
 
 const RECONNECT_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 300_000] as const;
@@ -94,11 +97,14 @@ export interface BotEventEngineDeps {
 }
 
 /**
- * Zero-quota real-time listener for bound groups, backed by
+ * Zero-quota real-time listener, backed by
  * `lark-cli event consume im.message.receive_v1 --as bot`.
  *
- * Only runs while at least one group binding is enabled. Stops cleanly via
- * stdin close / SIGTERM when the last binding is disabled or removed.
+ * Runs whenever the bot stream can feed something: the always-on inbox
+ * (`inboxEnabled` + at least one collectable kind), an enabled group binding,
+ * or an active bot-backed follow-up. Pulling the bot into a group is therefore
+ * enough to get its messages into the inbox without binding that group. Stops
+ * cleanly via stdin close / SIGTERM when none of those remain.
  */
 export class BotEventEngine {
   private child: ChildProcess | null = null;
@@ -109,7 +115,7 @@ export class BotEventEngine {
   private stdoutBuffer = "";
   private state: BotEventState = {
     status: "idle",
-    message: "未启用群绑定，机器人事件监听待机（0 API 额度）",
+    message: "收件箱或群绑定均未启用，机器人事件监听待机（0 API 额度）",
     eventsReceived: 0,
     lastEventAt: null,
   };
@@ -156,14 +162,44 @@ export class BotEventEngine {
         (item) => item.status === "active" && item.botBacked === true,
       );
 
-      if (enabledBindings.length === 0 && activeBotFollowups.length === 0) {
+      // The bot stream is the only zero-quota path into the inbox, so it must
+      // stay up whenever the inbox would accept at least one kind of message.
+      const inboxWanted =
+        settings.inboxEnabled &&
+        (settings.inboxIncludeMentions || settings.inboxIncludeGroupMessages);
+
+      if (
+        !inboxWanted &&
+        enabledBindings.length === 0 &&
+        activeBotFollowups.length === 0
+      ) {
         this.clearReconnect();
         this.stopChild();
         this.activeConfigKey = "";
         this.retryAttempt = 0;
         this.updateState({
           status: "idle",
-          message: "未启用群绑定或机器人群跟进，事件监听待机（0 API 额度）",
+          message: "收件箱未开启群消息接收，且无启用的群绑定或机器人群跟进，事件监听待机（0 API 额度）",
+        });
+        return;
+      }
+
+      // An inbox-only stream never had to exist before, so do not spawn it on a
+      // machine where Feishu was never connected: myOpenId is only written after
+      // a successful `lark-cli` identity check.
+      if (
+        inboxWanted &&
+        enabledBindings.length === 0 &&
+        activeBotFollowups.length === 0 &&
+        snapshot.meta.myOpenId.trim() === ""
+      ) {
+        this.clearReconnect();
+        this.stopChild();
+        this.activeConfigKey = "";
+        this.retryAttempt = 0;
+        this.updateState({
+          status: "idle",
+          message: "尚未连接飞书身份，收件箱无法通过机器人事件流接收群消息（0 API 额度）",
         });
         return;
       }
@@ -235,51 +271,106 @@ export class BotEventEngine {
       });
     }
 
-    // 2) Deliver to enabled group bindings (skip if muted or already delivered to inbox).
+    // 2) Deliver to enabled group bindings (skip if muted or already known).
     const mutedChats = pruneMutedChats(state.mutedChats, now);
-    if (mutedChats.some((item) => item.chatId === message.chatId)) return deliveredAny;
-
-    const binding = state.groupBindings.find(
-      (candidate) => candidate.enabled && candidate.chatId === message.chatId,
-    );
-    if (!binding) return deliveredAny;
-
+    const muted = mutedChats.some((entry) => entry.chatId === message.chatId);
     const known = new Set([
       ...state.inboxItems.map((item) => item.messageId),
       ...state.seenMessageIds,
     ]);
-    if (known.has(message.messageId)) return deliveredAny;
 
-    const enriched: RawLarkMessage = {
-      ...message,
-      chatName: message.chatName || binding.chatName || state.chatCache[message.chatId]?.name || "",
-    };
-    const item = toInboxItem(enriched, now);
-    if (!bindingShouldTrigger(binding, item)) return deliveredAny;
+    const settings = await this.deps.getSettings();
+    const binding = muted
+      ? undefined
+      : state.groupBindings.find(
+          (candidate) => candidate.enabled && candidate.chatId === message.chatId,
+        );
 
-    try {
-      await this.deps.wake(binding.targetAgentId, buildBindingWakePrompt(item, binding));
-    } catch (error) {
-      this.deps.log(`机器人事件唤起绑定会话失败：${binding.chatId}`, error);
+    if (binding && !known.has(message.messageId)) {
+      const enriched: RawLarkMessage = {
+        ...message,
+        chatName:
+          message.chatName || binding.chatName || state.chatCache[message.chatId]?.name || "",
+      };
+      const item = toInboxItem(enriched, now);
+      if (bindingShouldTrigger(binding, item)) {
+        try {
+          await this.deps.wake(binding.targetAgentId, buildBindingWakePrompt(item, binding));
+        } catch (error) {
+          this.deps.log(`机器人事件唤起绑定会话失败：${binding.chatId}`, error);
+          return deliveredAny;
+        }
+
+        item.dispatchedAt = now;
+        item.dispatchedAgentId = binding.targetAgentId;
+
+        await this.deps.store.update((draft) => {
+          if (!draft.inboxItems.some((entry) => entry.messageId === item.messageId)) {
+            draft.inboxItems = [...draft.inboxItems, item];
+          }
+          draft.seenMessageIds = [
+            ...new Set([...draft.seenMessageIds, item.messageId]),
+          ].slice(-3000);
+          const target = draft.groupBindings.find((entry) => entry.id === binding.id);
+          if (target) {
+            target.lastTriggeredAt = now;
+            target.triggerCount += 1;
+            target.updatedAt = now;
+          }
+        });
+        // The binding already reported this message: never add a second card.
+        return true;
+      }
+    }
+
+    // 3) Unbound groups: the bot stream drops the message straight into the
+    // inbox, with zero Feishu API calls and no per-group binding required.
+    if (!settings.inboxEnabled) return deliveredAny;
+    if (!settings.inboxIncludeMentions && !settings.inboxIncludeGroupMessages) {
+      return deliveredAny;
+    }
+    if (
+      settings.quietHoursEnabled &&
+      isQuietHours(now, settings.quietHoursStart, settings.quietHoursEnd)
+    ) {
       return deliveredAny;
     }
 
-    item.dispatchedAt = now;
-    item.dispatchedAgentId = binding.targetAgentId;
+    const consumed = new Set<string>();
+    for (const entry of state.followups) {
+      if (entry.status !== "active") continue;
+      for (const id of entry.baselineMessageIds) consumed.add(id);
+      for (const id of entry.seenMessageIds) consumed.add(id);
+    }
+    if (deliveredAny) consumed.add(message.messageId);
 
+    const enriched: RawLarkMessage = {
+      ...message,
+      chatName: message.chatName || state.chatCache[message.chatId]?.name || "",
+    };
+    const candidates = selectInboxCandidates([enriched], {
+      myOpenId,
+      includeP2p: false,
+      includeMentions: settings.inboxIncludeMentions,
+      includeGroupMessages: settings.inboxIncludeGroupMessages,
+      groupAllowlist: parseGroupAllowlist(settings.inboxGroupAllowlist),
+      filterBots: settings.inboxFilterBots,
+      knownIds: known,
+      consumedByFollowups: consumed,
+      mutedChatIds: new Set(mutedChats.map((entry) => entry.chatId)),
+    });
+    if (candidates.length === 0) return deliveredAny;
+
+    const fresh = candidates.map((candidate) => toInboxItem(candidate, now));
     await this.deps.store.update((draft) => {
-      if (!draft.inboxItems.some((entry) => entry.messageId === item.messageId)) {
-        draft.inboxItems = [...draft.inboxItems, item];
-      }
+      const existing = new Set(draft.inboxItems.map((entry) => entry.messageId));
+      draft.inboxItems = [
+        ...draft.inboxItems,
+        ...fresh.filter((item) => !existing.has(item.messageId)),
+      ];
       draft.seenMessageIds = [
-        ...new Set([...draft.seenMessageIds, item.messageId]),
+        ...new Set([...draft.seenMessageIds, ...fresh.map((item) => item.messageId)]),
       ].slice(-3000);
-      const target = draft.groupBindings.find((entry) => entry.id === binding.id);
-      if (target) {
-        target.lastTriggeredAt = now;
-        target.triggerCount += 1;
-        target.updatedAt = now;
-      }
     });
     return true;
   }

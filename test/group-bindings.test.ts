@@ -13,7 +13,14 @@ import type { LarkClient, ListChatMessagesInput } from "../server/lark-client.ts
 import { FeishuFollowupService } from "../server/service.ts";
 import { FeishuStore } from "../server/store.ts";
 import type { GroupBinding, InboxItem, StoredState } from "../shared/types.ts";
-import { followup, larkIdentity, message, settings, tempDir } from "./helpers.ts";
+import {
+  followup,
+  larkIdentity,
+  message,
+  settings,
+  stubSpawn,
+  tempDir,
+} from "./helpers.ts";
 
 const NOW = 20_000_000_000;
 
@@ -350,6 +357,7 @@ async function serviceFixture(botInChat = true): Promise<{
   const { dir, cleanup } = await tempDir();
   const service = new FeishuFollowupService({
     stateFile: join(dir, "state.json"),
+    spawnFn: stubSpawn(),
     getSettings: async () => settings(),
     getPaseo: () =>
       ({
