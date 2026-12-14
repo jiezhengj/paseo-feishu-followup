@@ -1,9 +1,36 @@
 import type { FeishuSettingsValues } from "../shared/settings.ts";
-import type { GroupBinding, InboxItem, RawLarkMessage } from "../shared/types.ts";
-import type { LarkClient, SearchMessagesInput } from "./lark-client.ts";
+import type { ChatCacheEntry, GroupBinding, InboxItem, RawLarkMessage } from "../shared/types.ts";
+import { isQuotaExceededError, type LarkClient, type SearchMessagesInput } from "./lark-client.ts";
 import { isQuietHours } from "./quiet-hours.ts";
 import { pruneMutedChats } from "./store.ts";
 import type { FeishuStore } from "./store.ts";
+
+const CHAT_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const QUOTA_BACKOFF_MS = 30 * 60 * 1000;
+
+/**
+ * Adaptive inbox polling delay: stays at the configured base interval while
+ * mail is arriving, then backs off during quiet stretches to save Feishu quota.
+ */
+export function resolveInboxPollDelayMs(input: {
+  baseSeconds: number;
+  idleMs: number;
+  quotaBackoffUntil: number;
+  now: number;
+}): number {
+  if (input.quotaBackoffUntil > input.now) {
+    return Math.max(1000, input.quotaBackoffUntil - input.now);
+  }
+  const base = Math.max(30, input.baseSeconds);
+  const idleMinutes = Math.max(0, input.idleMs) / 60_000;
+  if (idleMinutes >= 120) {
+    return Math.min(Math.max(base * 3, base), 900) * 1000;
+  }
+  if (idleMinutes >= 30) {
+    return Math.min(Math.max(base * 2, base), 600) * 1000;
+  }
+  return base * 1000;
+}
 
 export function isBotMessage(message: RawLarkMessage): boolean {
   if (message.isBot) return true;
@@ -286,6 +313,8 @@ export class InboxEngine {
   private stopped = false;
   /** True until the first poll of this process has run, which enables catch-up. */
   private startupPending = true;
+  private lastActivityAt = 0;
+  private quotaBackoffUntil = 0;
 
   private readonly deps: InboxEngineDeps;
 
@@ -326,7 +355,15 @@ export class InboxEngine {
       const settings = await this.deps.getSettings();
       if (!settings.inboxEnabled) return;
       if (this.inQuietHours(settings)) return;
-      this.schedule(settings.inboxPollIntervalSeconds * 1000);
+      const now = this.now();
+      const idleMs = this.lastActivityAt > 0 ? Math.max(0, now - this.lastActivityAt) : 0;
+      const delayMs = resolveInboxPollDelayMs({
+        baseSeconds: settings.inboxPollIntervalSeconds,
+        idleMs,
+        quotaBackoffUntil: this.quotaBackoffUntil,
+        now,
+      });
+      this.schedule(delayMs);
     } catch (error) {
       this.deps.log("读取收件箱配置失败", error);
     }
@@ -350,16 +387,23 @@ export class InboxEngine {
     this.timer.unref?.();
   }
 
-  async pollOnce(): Promise<void> {
+  async pollOnce(options: { force?: boolean } = {}): Promise<void> {
     if (this.polling) return;
     this.polling = true;
     try {
       await this.deps.store.load();
       const settings = await this.deps.getSettings();
       if (!settings.inboxEnabled) return;
-      if (this.inQuietHours(settings)) return;
+      if (!options.force && this.inQuietHours(settings)) return;
 
       const now = this.now();
+      if (!options.force && this.quotaBackoffUntil > now) return;
+      if (options.force) {
+        this.quotaBackoffUntil = 0;
+        this.lastActivityAt = now;
+      } else if (this.lastActivityAt === 0) {
+        this.lastActivityAt = now;
+      }
       const client = this.deps.getClient(settings);
       const state = this.deps.store.snapshot();
       const activeFollowups = state.followups.filter((item) => item.status === "active");
@@ -371,7 +415,6 @@ export class InboxEngine {
         });
       }
       const mutedChatIds = new Set(mutedChats.map((item) => item.chatId));
-      const bindings = state.groupBindings;
 
       let myOpenId = state.meta.myOpenId.trim();
       if (myOpenId === "") {
@@ -405,7 +448,8 @@ export class InboxEngine {
         return;
       }
 
-      const overlap = this.deps.overlapMs ?? 10 * 60 * 1000;
+      // Narrow overlap (2 min instead of 10 min) drastically reduces repeated search hits.
+      const overlap = this.deps.overlapMs ?? 2 * 60 * 1000;
       const initial = this.deps.initialLookbackMs ?? 2 * 60 * 60 * 1000;
       const cursor = lastPollAt > 0 ? lastPollAt : now - initial;
       const since =
@@ -413,61 +457,26 @@ export class InboxEngine {
           ? plan.since
           : Math.max(cursor - overlap, now - 7 * 24 * 60 * 60 * 1000);
 
-      const found: RawLarkMessage[] = [];
-      if (plan.includeP2p) {
-        const input: SearchMessagesInput = {
-          chatType: "p2p",
-          startTime: since,
-          endTime: now,
-          pageSize: 50,
-        };
-        found.push(...(await this.search(client, input)));
-      }
-      if (plan.includeMentions) {
-        const input: SearchMessagesInput = {
-          chatType: "group",
-          isAtMe: true,
-          startTime: since,
-          endTime: now,
-          pageSize: 50,
-        };
-        const mentions = await this.search(client, input);
-        found.push(...mentions.map((message) => ({ ...message, mentionedMe: true })));
-      }
-      if (plan.includeGroupMessages) {
-        const input: SearchMessagesInput = {
-          chatType: "group",
-          startTime: since,
-          endTime: now,
-          pageSize: 50,
-        };
-        const groupMessages = await this.search(client, input);
-        found.push(...groupMessages.map((message) => ({ ...message, mentionedMe: false })));
-      }
-
-      // A bound group that watches all traffic needs a direct pull: the global
-      // search only returns mentions, and the global toggle may well be off.
-      const bindingChats = bindingPullChatIds(bindings, mutedChatIds).slice(0, 10);
-      for (const chatId of bindingChats) {
-        try {
-          const messages = await client.listChatMessages({
-            chatId,
-            pageSize: 20,
-            order: "desc",
-            startTime: since,
-            endTime: now,
-          });
-          found.push(...messages.map((message) => ({ ...message, mentionedMe: false })));
-        } catch (error) {
-          this.deps.log(`拉取绑定群消息失败：${chatId}`, error);
-        }
-      }
-
       const knownIds = new Set(state.inboxItems.map((item) => item.messageId));
       const consumed = new Set<string>();
       for (const followup of activeFollowups) {
         for (const id of followup.baselineMessageIds) consumed.add(id);
         for (const id of followup.seenMessageIds) consumed.add(id);
+      }
+
+      const found = await this.collectMessages(client, {
+        plan,
+        since,
+        now,
+        excludeBotSender: settings.inboxFilterBots,
+        knownIds,
+        consumed,
+        chatCache: state.chatCache,
+      });
+
+      if (this.quotaBackoffUntil > now) {
+        // Quota hit mid-scan: do not advance cursor so messages are not skipped once quota resets.
+        return;
       }
 
       const candidates = selectInboxCandidates(found, {
@@ -480,10 +489,10 @@ export class InboxEngine {
         knownIds,
         consumedByFollowups: consumed,
         mutedChatIds,
-        bindingChatIds: new Set(bindingChats),
       });
 
       if (candidates.length > 0) {
+        this.lastActivityAt = now;
         const fresh = candidates.map((message) => toInboxItem(message, now));
         await this.deps.store.update((draft) => {
           draft.inboxItems = [...draft.inboxItems, ...fresh];
@@ -492,11 +501,7 @@ export class InboxEngine {
           ].slice(-3000);
           draft.cursors.inbox = now;
         });
-        const handledByBinding = await this.triggerGroupBindings(fresh, bindings, now);
-        await this.maybeAutoTriage(
-          settings,
-          fresh.filter((item) => !handledByBinding.has(item.messageId)),
-        );
+        await this.maybeAutoTriage(settings, fresh);
       } else {
         await this.deps.store.update((draft) => {
           draft.cursors.inbox = now;
@@ -507,11 +512,201 @@ export class InboxEngine {
     }
   }
 
-  private async search(client: LarkClient, input: SearchMessagesInput): Promise<RawLarkMessage[]> {
+  /**
+   * Two-phase collection when `searchMessageIds` is available:
+   * 1) Raw `messages/search` returns only `message_id[]` (1 call per bucket).
+   * 2) Drop known/consumed IDs locally; only fetch details via `mget` for truly new IDs,
+   *    and fill missing chat names from the 24h local cache.
+   */
+  private async collectMessages(
+    client: LarkClient,
+    input: {
+      plan: InboxPollPlan;
+      since: number;
+      now: number;
+      excludeBotSender: boolean;
+      knownIds: ReadonlySet<string>;
+      consumed: ReadonlySet<string>;
+      chatCache: Record<string, ChatCacheEntry>;
+    },
+  ): Promise<RawLarkMessage[]> {
+    const { plan, since, now, excludeBotSender, knownIds, consumed, chatCache } = input;
+    const buckets: Array<{
+      search: SearchMessagesInput;
+      chatTypeHint: "p2p" | "group";
+      mentionedMe?: boolean;
+      rank: number;
+    }> = [];
+    if (plan.includeP2p) {
+      buckets.push({
+        search: {
+          chatType: "p2p",
+          startTime: since,
+          endTime: now,
+          pageSize: 50,
+          excludeBotSender,
+        },
+        chatTypeHint: "p2p",
+        rank: 3,
+      });
+    }
+    if (plan.includeMentions) {
+      buckets.push({
+        search: {
+          chatType: "group",
+          isAtMe: true,
+          startTime: since,
+          endTime: now,
+          pageSize: 50,
+          excludeBotSender,
+        },
+        chatTypeHint: "group",
+        mentionedMe: true,
+        rank: 2,
+      });
+    }
+    if (plan.includeGroupMessages) {
+      buckets.push({
+        search: {
+          chatType: "group",
+          startTime: since,
+          endTime: now,
+          pageSize: 50,
+          excludeBotSender,
+        },
+        chatTypeHint: "group",
+        mentionedMe: false,
+        rank: 1,
+      });
+    }
+
+    if (buckets.length === 0) return [];
+
+    if (typeof client.searchMessageIds === "function") {
+      const idMeta = new Map<
+        string,
+        { chatTypeHint: "p2p" | "group"; mentionedMe?: boolean; rank: number }
+      >();
+      for (const bucket of buckets) {
+        if (this.quotaBackoffUntil > now) break;
+        const ids = await this.searchIds(client, bucket.search, now);
+        for (const id of ids) {
+          if (!id || knownIds.has(id) || consumed.has(id)) continue;
+          const existing = idMeta.get(id);
+          if (!existing || bucket.rank > existing.rank) {
+            idMeta.set(id, {
+              chatTypeHint: bucket.chatTypeHint,
+              mentionedMe: bucket.mentionedMe,
+              rank: bucket.rank,
+            });
+          }
+        }
+      }
+      if (idMeta.size === 0 || this.quotaBackoffUntil > now) return [];
+
+      let fetched: RawLarkMessage[];
+      try {
+        fetched = await client.getMessages([...idMeta.keys()]);
+      } catch (error) {
+        this.handleApiError("批量拉取新消息详情失败", error, now);
+        return [];
+      }
+
+      const enriched: RawLarkMessage[] = [];
+      const cacheUpdates: Record<string, ChatCacheEntry> = {};
+      for (const msg of fetched) {
+        const meta = idMeta.get(msg.messageId);
+        const chatType = msg.chatType === "unknown" && meta ? meta.chatTypeHint : msg.chatType;
+        let chatName = msg.chatName;
+        if (!chatName && msg.chatId && chatType === "group") {
+          const cached = cacheUpdates[msg.chatId] ?? chatCache[msg.chatId];
+          if (cached && now - cached.cachedAt < CHAT_CACHE_TTL_MS && cached.name) {
+            chatName = cached.name;
+          } else if (this.quotaBackoffUntil <= now) {
+            try {
+              const info = await client.getChatInfo(msg.chatId);
+              chatName = info.name;
+              cacheUpdates[msg.chatId] = {
+                name: info.name,
+                chatMode: info.chatMode,
+                groupMessageType: info.groupMessageType,
+                cachedAt: now,
+              };
+            } catch (error) {
+              this.handleApiError(`读取群名称失败：${msg.chatId}`, error, now);
+            }
+          }
+        } else if (chatName && msg.chatId && !chatCache[msg.chatId]) {
+          cacheUpdates[msg.chatId] = {
+            name: chatName,
+            chatMode: chatType,
+            groupMessageType: "",
+            cachedAt: now,
+          };
+        }
+        enriched.push({
+          ...msg,
+          chatType,
+          chatName,
+          ...(meta?.mentionedMe !== undefined ? { mentionedMe: meta.mentionedMe } : {}),
+        });
+      }
+
+      if (Object.keys(cacheUpdates).length > 0) {
+        await this.deps.store.update((draft) => {
+          draft.chatCache = { ...draft.chatCache, ...cacheUpdates };
+        });
+      }
+      return enriched;
+    }
+
+    // Fallback for test doubles that only implement `searchMessages`.
+    const found: RawLarkMessage[] = [];
+    for (const bucket of buckets) {
+      if (this.quotaBackoffUntil > now) break;
+      const messages = await this.search(client, bucket.search, now);
+      found.push(
+        ...messages.map((message) =>
+          bucket.mentionedMe !== undefined
+            ? { ...message, mentionedMe: bucket.mentionedMe }
+            : message,
+        ),
+      );
+    }
+    return found;
+  }
+
+  private handleApiError(label: string, error: unknown, now: number): void {
+    if (isQuotaExceededError(error)) {
+      this.quotaBackoffUntil = now + QUOTA_BACKOFF_MS;
+      this.deps.log(`${label}（飞书企业本月 API 额度已耗尽，收件箱暂停 30 分钟）`, error);
+      return;
+    }
+    this.deps.log(label, error);
+  }
+
+  private async searchIds(
+    client: LarkClient,
+    input: SearchMessagesInput,
+    now: number,
+  ): Promise<string[]> {
+    try {
+      return await client.searchMessageIds!(input);
+    } catch (error) {
+      this.handleApiError("搜索飞书消息 ID 失败", error, now);
+      return [];
+    }
+  }
+
+  private async search(
+    client: LarkClient,
+    input: SearchMessagesInput,
+    now: number,
+  ): Promise<RawLarkMessage[]> {
     try {
       return await client.searchMessages(input);
     } catch (error) {
-      this.deps.log("搜索飞书消息失败", error);
+      this.handleApiError("搜索飞书消息失败", error, now);
       return [];
     }
   }

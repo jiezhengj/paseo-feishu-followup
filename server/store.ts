@@ -2,6 +2,11 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
+  ApiCallMethod,
+  ApiCallSource,
+  ApiDailyTotal,
+  ApiMetricsState,
+  ChatCacheEntry,
   ChatKind,
   FeishuFollowup,
   FollowupStatus,
@@ -29,6 +34,17 @@ export function resolveStateFile(env: NodeJS.ProcessEnv = process.env): string {
   return join(home, "plugin-data", PLUGIN_ID, "state.json");
 }
 
+export function createEmptyApiMetrics(date = ""): ApiMetricsState {
+  return {
+    date,
+    todayTotal: 0,
+    bySource: { inbox: 0, followup: 0, manual: 0, other: 0 },
+    byMethod: { search: 0, mget: 0, listChat: 0, listThread: 0, chatInfo: 0, botCheck: 0 },
+    lastQuotaErrorAt: null,
+    recentDays: [],
+  };
+}
+
 export function createEmptyState(): StoredState {
   return {
     version: 1,
@@ -38,6 +54,8 @@ export function createEmptyState(): StoredState {
     cursors: {},
     mutedChats: [],
     groupBindings: [],
+    chatCache: {},
+    apiMetrics: createEmptyApiMetrics(),
     meta: { myOpenId: "", myName: "", updatedAt: 0 },
   };
 }
@@ -163,6 +181,69 @@ function dedupeBindings(bindings: GroupBinding[]): GroupBinding[] {
   });
 }
 
+function coerceChatCache(value: unknown): Record<string, ChatCacheEntry> {
+  if (!isRecord(value)) return {};
+  const entries: Array<[string, ChatCacheEntry]> = [];
+  for (const [chatId, raw] of Object.entries(value)) {
+    if (!chatId || !isRecord(raw)) continue;
+    entries.push([
+      chatId,
+      {
+        name: stringOf(raw.name),
+        chatMode: stringOf(raw.chatMode),
+        groupMessageType: stringOf(raw.groupMessageType),
+        cachedAt: numberOf(raw.cachedAt),
+      },
+    ]);
+  }
+  entries.sort((left, right) => right[1].cachedAt - left[1].cachedAt);
+  const result: Record<string, ChatCacheEntry> = {};
+  for (const [chatId, entry] of entries.slice(0, 500)) {
+    result[chatId] = entry;
+  }
+  return result;
+}
+
+function coerceApiMetrics(value: unknown): ApiMetricsState {
+  if (!isRecord(value)) return createEmptyApiMetrics();
+  const bySourceRaw = isRecord(value.bySource) ? value.bySource : {};
+  const byMethodRaw = isRecord(value.byMethod) ? value.byMethod : {};
+  const recentDays: ApiDailyTotal[] = Array.isArray(value.recentDays)
+    ? value.recentDays
+        .filter((entry): entry is Record<string, unknown> => isRecord(entry))
+        .map((entry) => ({
+          date: stringOf(entry.date),
+          total: Math.max(0, Math.round(numberOf(entry.total))),
+        }))
+        .filter((entry) => entry.date !== "")
+        .slice(-14)
+    : [];
+  const countOf = (source: Record<string, unknown>, key: string) =>
+    Math.max(0, Math.round(numberOf(source[key])));
+  const bySource: Record<ApiCallSource, number> = {
+    inbox: countOf(bySourceRaw, "inbox"),
+    followup: countOf(bySourceRaw, "followup"),
+    manual: countOf(bySourceRaw, "manual"),
+    other: countOf(bySourceRaw, "other"),
+  };
+  const byMethod: Record<ApiCallMethod, number> = {
+    search: countOf(byMethodRaw, "search"),
+    mget: countOf(byMethodRaw, "mget"),
+    listChat: countOf(byMethodRaw, "listChat"),
+    listThread: countOf(byMethodRaw, "listThread"),
+    chatInfo: countOf(byMethodRaw, "chatInfo"),
+    botCheck: countOf(byMethodRaw, "botCheck"),
+  };
+  return {
+    date: stringOf(value.date),
+    todayTotal: Math.max(0, Math.round(numberOf(value.todayTotal))),
+    bySource,
+    byMethod,
+    lastQuotaErrorAt: nullableNumber(value.lastQuotaErrorAt),
+    recentDays,
+  };
+}
+
 export function coerceState(value: unknown): StoredState {
   if (!isRecord(value)) return createEmptyState();
   const cursors: Record<string, number> = {};
@@ -194,6 +275,8 @@ export function coerceState(value: unknown): StoredState {
             .filter((item): item is GroupBinding => item !== null)
         : [],
     ),
+    chatCache: coerceChatCache(value.chatCache),
+    apiMetrics: coerceApiMetrics(value.apiMetrics),
     meta: {
       myOpenId: stringOf(meta.myOpenId),
       myName: stringOf(meta.myName),

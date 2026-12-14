@@ -256,7 +256,7 @@ test("listThreadMessages calls the thread endpoint with the official flags", asy
   assert.equal(args[args.indexOf("--thread") + 1], "omt_9");
   assert.equal(args[args.indexOf("--order") + 1], "desc");
   assert.equal(args[args.indexOf("--page-size") + 1], "50");
-  assert.equal(args.includes("--no-reactions"), false);
+  assert.equal(args.includes("--no-reactions"), true);
   assert.equal(args[args.indexOf("--format") + 1], "json");
 
   assert.equal(messages.length, 1);

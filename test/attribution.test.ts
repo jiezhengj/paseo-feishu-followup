@@ -74,6 +74,15 @@ function state(overrides: Partial<PublicState> = {}): PublicState {
     mutedChats: [],
     groupBindings: [],
     quietHours: { enabled: false, active: false, start: "22:00", end: "09:00" },
+    apiMetrics: {
+      date: "2026-01-01",
+      todayTotal: 0,
+      bySource: { inbox: 0, followup: 0, manual: 0, other: 0 },
+      byMethod: { search: 0, mget: 0, listChat: 0, listThread: 0, chatInfo: 0, botCheck: 0 },
+      lastQuotaErrorAt: null,
+      recentDays: [],
+    },
+    botEvents: { status: "idle", message: "", eventsReceived: 0, lastEventAt: null },
     ...overrides,
   };
 }

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { DEFAULT_SETTINGS, type FeishuSettingsValues } from "../shared/settings.ts";
 import type {
+  ApiCallSource,
   ChatKind,
   ConnectionState,
   FeishuFollowup,
@@ -20,9 +21,18 @@ import type {
   TriageOptions,
 } from "../shared/contracts.ts";
 import { createAgentInWorkspace, createAgentWaker, type AgentWaker, type PaseoApiLike } from "./agent-waker.ts";
+import { recordApiMetrics, rollApiMetricsDay } from "./api-metrics.ts";
+import { BotEventEngine } from "./bot-event-engine.ts";
 import { FollowupEngine } from "./followup-engine.ts";
 import { InboxEngine, buildTriagePrompt } from "./inbox-engine.ts";
-import { createLarkClient, LarkCliError, type LarkClient, type LarkClientConfig, type LarkIdentity } from "./lark-client.ts";
+import {
+  createLarkClient,
+  LarkCliError,
+  type ApiCallEvent,
+  type LarkClient,
+  type LarkClientConfig,
+  type LarkIdentity,
+} from "./lark-client.ts";
 import { LarkCommandError } from "./lark-command.ts";
 import { isQuietHours } from "./quiet-hours.ts";
 import { FeishuStore, pruneInboxItems, pruneMutedChats } from "./store.ts";
@@ -274,6 +284,7 @@ export class FeishuFollowupService {
   private readonly waker: AgentWaker;
   private readonly followups: FollowupEngine;
   private readonly inbox: InboxEngine;
+  private readonly botEvents: BotEventEngine;
   private connection: ConnectionState = {
     status: "unknown",
     kind: "other",
@@ -286,7 +297,7 @@ export class FeishuFollowupService {
     checkedAt: 0,
   };
   private clientKey = "";
-  private client: LarkClient | null = null;
+  private clientsBySource = new Map<ApiCallSource, LarkClient>();
 
   constructor(deps: ServiceDeps) {
     this.getSettings = deps.getSettings;
@@ -300,7 +311,7 @@ export class FeishuFollowupService {
     this.followups = new FollowupEngine({
       store: this.store,
       getSettings: () => this.settings(),
-      getClient: (settings) => this.clientFor(settings),
+      getClient: (settings) => this.clientFor(settings, "followup"),
       wake: (agentId, text) => this.waker.wake(agentId, text),
       log: deps.log,
       now: this.now,
@@ -309,7 +320,7 @@ export class FeishuFollowupService {
     this.inbox = new InboxEngine({
       store: this.store,
       getSettings: () => this.settings(),
-      getClient: (settings) => this.clientFor(settings),
+      getClient: (settings) => this.clientFor(settings, "inbox"),
       wake: (agentId, text) => this.waker.wake(agentId, text),
       createAgent: async (workspaceId, prompt) => {
         const api = this.getPaseo();
@@ -320,6 +331,14 @@ export class FeishuFollowupService {
         const created = await this.startTriageSession(prompt, {});
         return { agentId: created.agentId };
       },
+      log: deps.log,
+      now: this.now,
+    });
+
+    this.botEvents = new BotEventEngine({
+      store: this.store,
+      getSettings: () => this.settings(),
+      wake: (agentId, text) => this.waker.wake(agentId, text),
       log: deps.log,
       now: this.now,
     });
@@ -334,16 +353,38 @@ export class FeishuFollowupService {
     }
   }
 
-  private clientFor(settings: FeishuSettingsValues): LarkClient {
-    const key = `${settings.larkCliPath}\u0000${settings.larkProfile}`;
-    if (!this.client || this.clientKey !== key) {
-      this.client = this.createClient({
-        cliPath: settings.larkCliPath,
-        profile: settings.larkProfile,
+  private recordApiCall(source: ApiCallSource, event: ApiCallEvent): void {
+    void this.store
+      .update((draft) => {
+        draft.apiMetrics = recordApiMetrics(draft.apiMetrics, {
+          source,
+          method: event.method,
+          count: event.count,
+          quotaExceeded: event.quotaExceeded,
+          now: this.now(),
+        });
+      })
+      .catch(() => {
+        // metrics persistence must never break normal calls
       });
+  }
+
+  private clientFor(settings: FeishuSettingsValues, source: ApiCallSource = "manual"): LarkClient {
+    const key = `${settings.larkCliPath}\u0000${settings.larkProfile}`;
+    if (this.clientKey !== key) {
+      this.clientsBySource.clear();
       this.clientKey = key;
     }
-    return this.client;
+    let client = this.clientsBySource.get(source);
+    if (!client) {
+      client = this.createClient({
+        cliPath: settings.larkCliPath,
+        profile: settings.larkProfile,
+        onApiCall: (event) => this.recordApiCall(source, event),
+      });
+      this.clientsBySource.set(source, client);
+    }
+    return client;
   }
 
   async load(): Promise<void> {
@@ -353,18 +394,21 @@ export class FeishuFollowupService {
   start(): void {
     this.followups.start();
     this.inbox.start();
+    this.botEvents.start();
   }
 
   stop(): void {
     this.followups.stop();
     this.inbox.stop();
+    this.botEvents.stop();
   }
 
-  /** Re-evaluates both schedules after settings change or a follow-up edit. */
+  /** Re-evaluates schedules and bot event listener after settings or binding edits. */
   async resync(): Promise<void> {
     await this.store.load();
     await this.followups.sync();
     await this.inbox.sync();
+    await this.botEvents.sync();
   }
 
   async state(): Promise<PublicState> {
@@ -400,6 +444,8 @@ export class FeishuFollowupService {
         start: settings.quietHoursStart,
         end: settings.quietHoursEnd,
       },
+      apiMetrics: rollApiMetricsDay(state.apiMetrics, this.now()),
+      botEvents: this.botEvents.snapshot(),
     };
   }
 
@@ -567,7 +613,7 @@ export class FeishuFollowupService {
     const parts: string[] = [];
     if (scope === "all" || scope === "followup") {
       try {
-        await this.followups.pollOnce();
+        await this.followups.pollOnce({ force: true });
         parts.push("已检查跟进");
       } catch (error) {
         this.log("手动刷新跟进失败", error);
@@ -576,7 +622,7 @@ export class FeishuFollowupService {
     }
     if (scope === "all" || scope === "inbox") {
       try {
-        await this.inbox.pollOnce();
+        await this.inbox.pollOnce({ force: true });
         parts.push("已检查收件箱");
       } catch (error) {
         this.log("手动刷新收件箱失败", error);
@@ -1029,7 +1075,30 @@ export class FeishuFollowupService {
       return { ok: false, message: "群 id 和目标会话都不能为空", state: await this.state() };
     }
     const now = this.now();
+    await this.store.load();
+    const existingBinding = this.store.snapshot().groupBindings.find((item) => item.chatId === chatId);
+    const nextEnabled = input.enabled ?? existingBinding?.enabled ?? true;
     let name = (input.chatName ?? "").trim();
+
+    // Strict bot-event gate: group bindings only work via zero-quota bot events,
+    // so enabling or creating a binding requires the app bot to be in the group.
+    if (nextEnabled) {
+      const settings = await this.settings();
+      const client = this.clientFor(settings, "manual");
+      if (typeof client.checkBotInChat === "function") {
+        const check = await client.checkBotInChat(chatId);
+        if (!check.inChat) {
+          return {
+            ok: false,
+            message:
+              "无法绑定该群：飞书应用机器人尚未加入此群。群绑定仅支持 0 额度的机器人事件推送，请先将机器人拉入该群后再重试。",
+            state: await this.state(),
+          };
+        }
+        if (!name && check.chatName) name = check.chatName;
+      }
+    }
+
     let created = false;
     await this.store.update((draft) => {
       const existing = draft.groupBindings.find((item) => item.chatId === chatId);
@@ -1044,7 +1113,7 @@ export class FeishuFollowupService {
         chatId,
         chatName: name,
         targetAgentId,
-        enabled: input.enabled ?? existing?.enabled ?? true,
+        enabled: nextEnabled,
         triggerOnMention: input.triggerOnMention ?? existing?.triggerOnMention ?? true,
         triggerOnAllMessages: input.triggerOnAllMessages ?? existing?.triggerOnAllMessages ?? false,
         replyMode: input.replyMode ?? existing?.replyMode ?? "draft_only",
@@ -1059,9 +1128,10 @@ export class FeishuFollowupService {
       ];
       created = !existing;
     });
+    await this.botEvents.sync();
     return {
       ok: true,
-      message: created ? `已绑定 ${name || chatId}` : `已更新 ${name || chatId} 的绑定`,
+      message: created ? `已绑定 ${name || chatId}（机器人事件推送模式，0 API 额度）` : `已更新 ${name || chatId} 的绑定`,
       state: await this.state(),
     };
   }
@@ -1083,6 +1153,7 @@ export class FeishuFollowupService {
       );
       removed = draft.groupBindings.length !== before;
     });
+    await this.botEvents.sync();
     return {
       ok: removed,
       message: removed ? "已解除群绑定" : "没有找到对应的群绑定",

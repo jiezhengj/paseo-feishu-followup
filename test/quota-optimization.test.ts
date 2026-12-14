@@ -1,0 +1,325 @@
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import test from "node:test";
+import { estimateMonthlyCalls, recordApiMetrics, rollApiMetricsDay } from "../server/api-metrics.ts";
+import { parseBotMessageEvent } from "../server/bot-event-engine.ts";
+import { FollowupEngine, resolveFollowupIntervalMs } from "../server/followup-engine.ts";
+import { InboxEngine, resolveInboxPollDelayMs } from "../server/inbox-engine.ts";
+import {
+  createLarkClient,
+  isQuotaExceededError,
+  LarkCliError,
+  type ApiCallEvent,
+  type LarkClient,
+  type LarkRunner,
+  type SearchMessagesInput,
+} from "../server/lark-client.ts";
+import { createEmptyApiMetrics, FeishuStore } from "../server/store.ts";
+import { followup, larkIdentity, message, settings, tempDir } from "./helpers.ts";
+
+const NOW = Date.UTC(2026, 11, 14, 10, 0, 0);
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+
+test("searchMessageIds calls raw POST /open-apis/im/v1/messages/search and skips enrichment", async () => {
+  const calls: Array<{ args: readonly string[] }> = [];
+  const events: ApiCallEvent[] = [];
+  const runner: LarkRunner = async (_cmd, args) => {
+    calls.push({ args });
+    return {
+      stdout: JSON.stringify({ ok: true, data: { items: ["om_1", "om_2", "om_1"] } }),
+      stderr: "",
+    };
+  };
+
+  const client = createLarkClient({
+    cliPath: "lark-cli",
+    profile: "work",
+    runner,
+    onApiCall: (event) => events.push(event),
+  });
+
+  const ids = await client.searchMessageIds!({
+    chatIds: ["oc_1", "oc_2"],
+    chatType: "group",
+    isAtMe: true,
+    excludeBotSender: true,
+    startTime: NOW - HOUR,
+    endTime: NOW,
+    pageSize: 30,
+  });
+
+  assert.deepEqual(ids, ["om_1", "om_2"]);
+  assert.equal(calls.length, 1);
+  const args = calls[0]!.args;
+  assert.deepEqual(args.slice(0, 7), [
+    "--profile",
+    "work",
+    "--as",
+    "user",
+    "api",
+    "POST",
+    "/open-apis/im/v1/messages/search",
+  ]);
+  const dataArg = JSON.parse(args[args.indexOf("--data") + 1]!);
+  assert.deepEqual(dataArg.filter.chat_ids, ["oc_1", "oc_2"]);
+  assert.equal(dataArg.filter.chat_type, "group");
+  assert.equal(dataArg.filter.is_at_me, true);
+  assert.deepEqual(dataArg.filter.exclude_from_types, ["bot"]);
+  assert.deepEqual(events, [{ method: "search", count: 1, quotaExceeded: false }]);
+});
+
+test("checkBotInChat uses --as bot and reports membership cleanly", async () => {
+  const calls: Array<{ args: readonly string[] }> = [];
+  const okClient = createLarkClient({
+    cliPath: "lark-cli",
+    profile: "",
+    runner: async (_cmd, args) => {
+      calls.push({ args });
+      return { stdout: JSON.stringify({ ok: true, data: { name: "核心群" } }), stderr: "" };
+    },
+  });
+
+  const ok = await okClient.checkBotInChat!("oc_team");
+  assert.deepEqual(ok, { inChat: true, chatName: "核心群", reason: "" });
+  assert.deepEqual(calls[0]?.args, ["--as", "bot", "im", "chats", "get", "--chat-id", "oc_team", "--json"]);
+
+  const failClient = createLarkClient({
+    cliPath: "lark-cli",
+    profile: "",
+    runner: async () => ({
+      stdout: JSON.stringify({ ok: false, error: { code: 230002, message: "Bot/User can NOT be out of the chat" } }),
+      stderr: "",
+    }),
+  });
+  const missing = await failClient.checkBotInChat!("oc_other");
+  assert.equal(missing.inChat, false);
+  assert.match(missing.reason, /out of the chat/i);
+});
+
+test("quota error 99991403 is classified as LarkCliError('quota') and reported to metrics", async () => {
+  const events: ApiCallEvent[] = [];
+  const client = createLarkClient({
+    cliPath: "lark-cli",
+    profile: "",
+    runner: async () => ({
+      stdout: JSON.stringify({
+        ok: false,
+        error: { code: 99991403, message: "This month's API call quota has been exceeded" },
+      }),
+      stderr: "",
+    }),
+    onApiCall: (event) => events.push(event),
+  });
+
+  await assert.rejects(
+    () => client.searchMessageIds!({ chatType: "p2p" }),
+    (err: unknown) => err instanceof LarkCliError && err.code === "quota" && isQuotaExceededError(err),
+  );
+  assert.deepEqual(events, [{ method: "search", count: 1, quotaExceeded: true }]);
+});
+
+test("InboxEngine two-phase fetch skips mget when all searched IDs are already known and caches chat names", async () => {
+  const { dir, cleanup } = await tempDir();
+  const searchInputs: SearchMessagesInput[] = [];
+  const mgetCalls: string[][] = [];
+  const chatInfoCalls: string[] = [];
+
+  try {
+    const store = new FeishuStore(join(dir, "state.json"), () => NOW);
+    await store.load();
+    await store.update((draft) => {
+      draft.meta.myOpenId = "ou_me";
+    });
+
+    let returnedIds = ["om_1"];
+    const client = {
+      whoami: async () => larkIdentity({ openId: "ou_me" }),
+      searchMessageIds: async (input: SearchMessagesInput) => {
+        searchInputs.push(input);
+        return input.chatType === "group" ? returnedIds : [];
+      },
+      getMessages: async (ids: readonly string[]) => {
+        mgetCalls.push([...ids]);
+        return ids.map((id) =>
+          message({
+            messageId: id,
+            chatId: "oc_proj",
+            chatType: "group",
+            chatName: "",
+            senderId: "ou_peer",
+          }),
+        );
+      },
+      getChatInfo: async (chatId: string) => {
+        chatInfoCalls.push(chatId);
+        return { chatMode: "group", name: "研发群", groupMessageType: "" };
+      },
+    } as unknown as LarkClient;
+
+    const engine = new InboxEngine({
+      store,
+      getSettings: async () => settings({ inboxIncludeP2p: false, inboxIncludeMentions: true, inboxFilterBots: true }),
+      getClient: () => client,
+      wake: async () => undefined,
+      createAgent: async () => ({ agentId: "" }),
+      log: () => undefined,
+      now: () => NOW,
+    });
+
+    // Poll 1: om_1 is new -> 1 mget + 1 getChatInfo (cached).
+    await engine.pollOnce();
+    assert.equal(searchInputs[0]?.excludeBotSender, true);
+    assert.deepEqual(mgetCalls, [["om_1"]]);
+    assert.deepEqual(chatInfoCalls, ["oc_proj"]);
+    assert.equal(store.snapshot().inboxItems[0]?.chatName, "研发群");
+
+    // Poll 2: overlap window returns om_1 again -> 0 mget, 0 getChatInfo!
+    await engine.pollOnce();
+    assert.equal(mgetCalls.length, 1);
+    assert.equal(chatInfoCalls.length, 1);
+
+    // Poll 3: om_2 arrives in the same group -> 1 mget for ONLY om_2, 0 getChatInfo (cache hit)!
+    returnedIds = ["om_1", "om_2"];
+    await engine.pollOnce();
+    assert.deepEqual(mgetCalls, [["om_1"], ["om_2"]]);
+    assert.equal(chatInfoCalls.length, 1);
+    assert.equal(store.snapshot().inboxItems.length, 2);
+    assert.equal(store.snapshot().inboxItems[1]?.chatName, "研发群");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("resolveInboxPollDelayMs applies adaptive backoff and quota circuit breaker", () => {
+  assert.equal(
+    resolveInboxPollDelayMs({ baseSeconds: 180, idleMs: 5 * MIN, quotaBackoffUntil: 0, now: NOW }),
+    180_000,
+  );
+  assert.equal(
+    resolveInboxPollDelayMs({ baseSeconds: 180, idleMs: 45 * MIN, quotaBackoffUntil: 0, now: NOW }),
+    360_000,
+  );
+  assert.equal(
+    resolveInboxPollDelayMs({ baseSeconds: 180, idleMs: 180 * MIN, quotaBackoffUntil: 0, now: NOW }),
+    540_000,
+  );
+  assert.equal(
+    resolveInboxPollDelayMs({
+      baseSeconds: 180,
+      idleMs: 0,
+      quotaBackoffUntil: NOW + 30 * MIN,
+      now: NOW,
+    }),
+    30 * MIN,
+  );
+});
+
+test("resolveFollowupIntervalMs steps down smoothly as a follow-up ages", () => {
+  assert.equal(resolveFollowupIntervalMs({ createdAt: NOW - 5 * MIN, lastReplyAt: null }, 60, NOW), 60_000);
+  assert.equal(resolveFollowupIntervalMs({ createdAt: NOW - 20 * MIN, lastReplyAt: null }, 60, NOW), 180_000);
+  assert.equal(resolveFollowupIntervalMs({ createdAt: NOW - 2 * HOUR, lastReplyAt: null }, 60, NOW), 600_000);
+  assert.equal(resolveFollowupIntervalMs({ createdAt: NOW - 8 * HOUR, lastReplyAt: null }, 60, NOW), 1_200_000);
+  // A fresh reply resets the backoff back to the base interval.
+  assert.equal(
+    resolveFollowupIntervalMs({ createdAt: NOW - 8 * HOUR, lastReplyAt: NOW - 2 * MIN }, 60, NOW),
+    60_000,
+  );
+});
+
+test("FollowupEngine batch-probes multiple non-thread chats with 1 search call", async () => {
+  const { dir, cleanup } = await tempDir();
+  const searchCalls: SearchMessagesInput[] = [];
+  const mgetCalls: string[][] = [];
+  const listCalls: string[] = [];
+  const wakes: Array<{ agentId: string; text: string }> = [];
+
+  try {
+    const store = new FeishuStore(join(dir, "state.json"), () => NOW);
+    await store.load();
+    await store.update((draft) => {
+      draft.meta.myOpenId = "ou_me";
+      draft.followups = [
+        followup({ id: "f1", chatId: "oc_a", threadId: "", targetAgentId: "agent_a", createdAt: NOW - 5 * MIN, baselineMessageIds: ["om_a0"] }),
+        followup({ id: "f2", chatId: "oc_b", threadId: "", targetAgentId: "agent_b", createdAt: NOW - 5 * MIN, baselineMessageIds: ["om_b0"] }),
+      ];
+    });
+
+    const client = {
+      whoami: async () => larkIdentity({ openId: "ou_me" }),
+      searchMessageIds: async (input: SearchMessagesInput) => {
+        searchCalls.push(input);
+        return ["om_a0", "om_b1"];
+      },
+      getMessages: async (ids: readonly string[]) => {
+        mgetCalls.push([...ids]);
+        return [
+          message({ messageId: "om_b1", chatId: "oc_b", threadId: "", senderId: "ou_other", content: "已完成" }),
+        ];
+      },
+      listChatMessages: async ({ chatId }: { chatId: string }) => {
+        listCalls.push(chatId);
+        return [];
+      },
+    } as unknown as LarkClient;
+
+    const engine = new FollowupEngine({
+      store,
+      getSettings: async () => settings(),
+      getClient: () => client,
+      wake: async (agentId, text) => {
+        wakes.push({ agentId, text });
+      },
+      log: () => undefined,
+      now: () => NOW,
+    });
+
+    await engine.pollOnce();
+    assert.equal(searchCalls.length, 1);
+    assert.deepEqual(searchCalls[0]?.chatIds, ["oc_a", "oc_b"]);
+    assert.equal(listCalls.length, 0);
+    assert.deepEqual(mgetCalls, [["om_b1"]]);
+    assert.equal(wakes.length, 1);
+    assert.equal(wakes[0]?.agentId, "agent_b");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("parseBotMessageEvent extracts mention and ignores malformed lines", () => {
+  assert.equal(parseBotMessageEvent("not json", "ou_me"), null);
+  const parsed = parseBotMessageEvent(
+    JSON.stringify({
+      message_id: "om_9",
+      chat_id: "oc_g",
+      chat_type: "group",
+      sender_id: "ou_u",
+      sender_type: "user",
+      content: "hello",
+      mentions: [{ id: "ou_me", key: "@_user_1", name: "Me" }],
+    }),
+    "ou_me",
+  );
+  assert.equal(parsed?.messageId, "om_9");
+  assert.equal(parsed?.mentionedMe, true);
+  assert.equal(parsed?.isBot, false);
+});
+
+test("api-metrics records counts, rolls over days, and estimates monthly volume", () => {
+  const day1 = Date.UTC(2026, 11, 13, 12, 0, 0);
+  const day2 = Date.UTC(2026, 11, 14, 12, 0, 0);
+  let metrics = createEmptyApiMetrics();
+  metrics = recordApiMetrics(metrics, { source: "inbox", method: "search", count: 100, now: day1 });
+  metrics = recordApiMetrics(metrics, { source: "followup", method: "listThread", count: 20, now: day1 });
+  assert.equal(metrics.todayTotal, 120);
+  assert.equal(metrics.bySource.inbox, 100);
+  assert.equal(metrics.byMethod.listThread, 20);
+
+  const rolled = rollApiMetricsDay(metrics, day2);
+  assert.equal(rolled.todayTotal, 0);
+  assert.equal(rolled.recentDays.length, 1);
+  assert.equal(rolled.recentDays[0]?.total, 120);
+
+  const day2Metrics = recordApiMetrics(rolled, { source: "inbox", method: "search", count: 80, now: day2 });
+  assert.equal(estimateMonthlyCalls(day2Metrics, day2), 3000);
+});

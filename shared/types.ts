@@ -133,6 +133,48 @@ export interface StoreMeta {
   updatedAt: number;
 }
 
+/** Cached chat metadata so repeated messages in the same chat skip `chats/get`. */
+export interface ChatCacheEntry {
+  name: string;
+  chatMode: string;
+  groupMessageType: string;
+  cachedAt: number;
+}
+
+export type ApiCallSource = "inbox" | "followup" | "manual" | "other";
+
+export type ApiCallMethod =
+  | "search"
+  | "mget"
+  | "listChat"
+  | "listThread"
+  | "chatInfo"
+  | "botCheck";
+
+export interface ApiDailyTotal {
+  date: string;
+  total: number;
+}
+
+/** Local counter for quota-bearing Feishu OpenAPI calls made by this plugin. */
+export interface ApiMetricsState {
+  date: string;
+  todayTotal: number;
+  bySource: Record<ApiCallSource, number>;
+  byMethod: Record<ApiCallMethod, number>;
+  lastQuotaErrorAt: number | null;
+  recentDays: ApiDailyTotal[];
+}
+
+export type BotEventStatus = "idle" | "connecting" | "ready" | "error";
+
+export interface BotEventState {
+  status: BotEventStatus;
+  message: string;
+  eventsReceived: number;
+  lastEventAt: number | null;
+}
+
 export interface StoredState {
   version: 1;
   followups: FeishuFollowup[];
@@ -145,5 +187,9 @@ export interface StoredState {
   mutedChats: MutedChat[];
   /** Groups with a long lived session binding. */
   groupBindings: GroupBinding[];
+  /** Cached chat names / modes keyed by chat_id to avoid redundant chat lookups. */
+  chatCache: Record<string, ChatCacheEntry>;
+  /** Local API call counts for visibility and monthly quota estimation. */
+  apiMetrics: ApiMetricsState;
   meta: StoreMeta;
 }

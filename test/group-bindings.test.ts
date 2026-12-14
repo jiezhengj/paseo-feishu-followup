@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
 import type { PaseoApiLike } from "../server/agent-waker.ts";
+import { BotEventEngine } from "../server/bot-event-engine.ts";
 import {
   bindingPullChatIds,
   bindingShouldTrigger,
@@ -158,45 +159,10 @@ async function harness(options: {
   return { store, engine, wakes, pulls, cleanup };
 }
 
-test("a bound group still feeds the inbox and wakes its session when the global toggle is off", async () => {
+test("InboxEngine no longer polls bound groups (delegated to zero-quota BotEventEngine)", async () => {
   const h = await harness({
     bindings: [binding({ triggerOnAllMessages: true })],
     plainMessages: [message({ messageId: "om_plain", chatId: "oc_group", chatType: "group", mentionedMe: false })],
-    overrides: {
-      inboxAutoTriageEnabled: true,
-      inboxAutoTriageTargetAgentId: "agent_triage",
-    },
-  });
-  try {
-    await h.engine.pollOnce();
-    assert.equal(h.pulls.length, 1);
-    assert.equal(h.pulls[0]?.chatId, "oc_group");
-    assert.equal(h.pulls[0]?.pageSize, 20);
-    assert.equal(h.pulls[0]?.order, "desc");
-
-    const items = h.store.snapshot().inboxItems;
-    assert.equal(items.length, 1);
-    assert.equal(items[0]?.priority, "low");
-    assert.equal(items[0]?.dispatchedAgentId, "agent_bound");
-    assert.equal(items[0]?.triagedAt, null);
-
-    // Only the binding wakes the session: global triage must not fire again.
-    assert.equal(h.wakes.length, 1);
-    assert.equal(h.wakes[0]?.agentId, "agent_bound");
-    assert.match(h.wakes[0]?.text ?? "", /项目群/);
-
-    const saved = h.store.snapshot().groupBindings[0];
-    assert.equal(saved?.triggerCount, 1);
-    assert.equal(saved?.lastTriggeredAt, NOW);
-  } finally {
-    await h.cleanup();
-  }
-});
-
-test("without triggerOnAllMessages the group is not pulled and does not wake", async () => {
-  const h = await harness({
-    bindings: [binding({ triggerOnAllMessages: false })],
-    plainMessages: [message({ messageId: "om_plain", chatId: "oc_group", chatType: "group" })],
   });
   try {
     await h.engine.pollOnce();
@@ -208,26 +174,106 @@ test("without triggerOnAllMessages the group is not pulled and does not wake", a
   }
 });
 
-test("a mention wakes the binding even when all-message mode is off", async () => {
-  const h = await harness({
-    bindings: [binding({ triggerOnAllMessages: false })],
-    mentionMessages: [
-      message({
-        messageId: "om_mention",
-        chatId: "oc_group",
-        chatType: "group",
-        content: "@我 帮忙看下",
-      }),
-    ],
-  });
+test("BotEventEngine feeds bound groups in real time with zero API polling", async () => {
+  const { dir, cleanup } = await tempDir();
+  const wakes: Array<{ agentId: string; text: string }> = [];
   try {
-    await h.engine.pollOnce();
-    assert.equal(h.wakes.length, 1);
-    const stored = h.store.snapshot().inboxItems[0];
+    const store = new FeishuStore(join(dir, "state.json"), () => NOW);
+    await store.load();
+    await store.update((draft) => {
+      draft.meta.myOpenId = "ou_me";
+      draft.groupBindings = [binding({ triggerOnAllMessages: true })];
+    });
+    const botEngine = new BotEventEngine({
+      store,
+      getSettings: async () => settings(),
+      wake: async (agentId, text) => {
+        wakes.push({ agentId, text });
+      },
+      log: () => undefined,
+      now: () => NOW,
+    });
+
+    const delivered = await botEngine.handleEventLine(
+      JSON.stringify({
+        message_id: "om_evt_plain",
+        chat_id: "oc_group",
+        chat_type: "group",
+        sender_id: "ou_peer",
+        sender_type: "user",
+        content: "群里新进展",
+        create_time: "1700000000000",
+      }),
+    );
+    assert.equal(delivered, true);
+    assert.equal(wakes.length, 1);
+    assert.equal(wakes[0]?.agentId, "agent_bound");
+    assert.match(wakes[0]?.text ?? "", /项目群/);
+
+    const items = store.snapshot().inboxItems;
+    assert.equal(items.length, 1);
+    assert.equal(items[0]?.priority, "low");
+    assert.equal(items[0]?.dispatchedAgentId, "agent_bound");
+
+    const saved = store.snapshot().groupBindings[0];
+    assert.equal(saved?.triggerCount, 1);
+    assert.equal(saved?.lastTriggeredAt, NOW);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("BotEventEngine wakes mention-only bindings when myOpenId is mentioned", async () => {
+  const { dir, cleanup } = await tempDir();
+  const wakes: Array<{ agentId: string; text: string }> = [];
+  try {
+    const store = new FeishuStore(join(dir, "state.json"), () => NOW);
+    await store.load();
+    await store.update((draft) => {
+      draft.meta.myOpenId = "ou_me";
+      draft.groupBindings = [binding({ triggerOnAllMessages: false, triggerOnMention: true })];
+    });
+    const botEngine = new BotEventEngine({
+      store,
+      getSettings: async () => settings(),
+      wake: async (agentId, text) => {
+        wakes.push({ agentId, text });
+      },
+      log: () => undefined,
+      now: () => NOW,
+    });
+
+    const skipped = await botEngine.handleEventLine(
+      JSON.stringify({
+        message_id: "om_evt_no_at",
+        chat_id: "oc_group",
+        chat_type: "group",
+        sender_id: "ou_peer",
+        sender_type: "user",
+        content: "随便聊聊",
+      }),
+    );
+    assert.equal(skipped, false);
+    assert.equal(wakes.length, 0);
+
+    const delivered = await botEngine.handleEventLine(
+      JSON.stringify({
+        message_id: "om_evt_at_me",
+        chat_id: "oc_group",
+        chat_type: "group",
+        sender_id: "ou_peer",
+        sender_type: "user",
+        content: "@我 帮忙看下",
+        mentions: [{ id: "ou_me", key: "@_user_1", name: "我" }],
+      }),
+    );
+    assert.equal(delivered, true);
+    assert.equal(wakes.length, 1);
+    const stored = store.snapshot().inboxItems[0];
     assert.equal(stored?.isMention, true);
     assert.equal(stored?.dispatchedAgentId, "agent_bound");
   } finally {
-    await h.cleanup();
+    await cleanup();
   }
 });
 
@@ -296,7 +342,7 @@ test("follow-ups consumed by other flows keep binding messages out", async () =>
   }
 });
 
-async function serviceFixture(): Promise<{
+async function serviceFixture(botInChat = true): Promise<{
   service: FeishuFollowupService;
   store: FeishuStore;
   cleanup(): Promise<void>;
@@ -309,12 +355,36 @@ async function serviceFixture(): Promise<{
       ({
         agents: { ref: () => ({ send: async () => ({}) }) },
       }) as unknown as PaseoApiLike,
+    createClient: () =>
+      ({
+        checkBotInChat: async (chatId: string) =>
+          botInChat
+            ? { inChat: true, chatName: chatId === "oc_group" ? "项目群" : "", reason: "" }
+            : { inChat: false, chatName: "", reason: "bot not in chat" },
+      }) as unknown as LarkClient,
     log: () => undefined,
     now: () => NOW,
   });
   await service.load();
   return { service, store: service.store, cleanup };
 }
+
+test("upsert rejects group binding when the app bot is not in the group", async () => {
+  const { service, cleanup } = await serviceFixture(false);
+  try {
+    const rejected = await service.upsertGroupBinding({
+      chatId: "oc_group",
+      chatName: "项目群",
+      targetAgentId: "agent_a",
+    });
+    assert.equal(rejected.ok, false);
+    assert.match(rejected.message, /机器人/);
+    assert.equal(rejected.state.groupBindings.length, 0);
+  } finally {
+    service.stop();
+    await cleanup();
+  }
+});
 
 test("upsert creates then updates, remove deletes", async () => {
   const { service, store, cleanup } = await serviceFixture();

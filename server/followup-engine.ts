@@ -1,8 +1,30 @@
 import type { FeishuSettingsValues } from "../shared/settings.ts";
 import type { FeishuFollowup, RawLarkMessage } from "../shared/types.ts";
-import type { LarkClient } from "./lark-client.ts";
+import { isQuotaExceededError, type LarkClient } from "./lark-client.ts";
 import { isQuietHours } from "./quiet-hours.ts";
 import type { FeishuStore } from "./store.ts";
+
+const QUOTA_BACKOFF_MS = 30 * 60 * 1000;
+
+/**
+ * Stepped backoff per follow-up: stays responsive for the first 15 minutes
+ * after sending or receiving a reply, then gradually widens the interval so
+ * long-lived follow-ups stop burning API quota.
+ */
+export function resolveFollowupIntervalMs(
+  followup: Pick<FeishuFollowup, "createdAt" | "lastReplyAt">,
+  baseSeconds: number,
+  now: number,
+): number {
+  const base = Math.max(15, baseSeconds);
+  const anchor = followup.lastReplyAt ?? followup.createdAt;
+  const idleMs = Number.isFinite(anchor) && anchor > 0 ? Math.max(0, now - anchor) : 0;
+  const idleMinutes = idleMs / 60_000;
+  if (idleMinutes >= 360) return Math.max(base, 1200) * 1000;
+  if (idleMinutes >= 60) return Math.max(base, 600) * 1000;
+  if (idleMinutes >= 15) return Math.max(base, 180) * 1000;
+  return base * 1000;
+}
 
 /** Whether a follow-up scan is worth scheduling at all. Zero active follow-ups means zero requests. */
 export function shouldPollFollowups(settings: FeishuSettingsValues, activeCount: number): boolean {
@@ -164,6 +186,8 @@ export class FollowupEngine {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private polling = false;
   private stopped = false;
+  private readonly lastCheckedByGroup = new Map<string, number>();
+  private quotaBackoffUntil = 0;
 
   private readonly deps: FollowupEngineDeps;
 
@@ -205,7 +229,13 @@ export class FollowupEngine {
       const settings = await this.deps.getSettings();
       const active = this.deps.store.snapshot().followups.filter((item) => item.status === "active");
       if (!shouldPollFollowups(settings, active.length)) return;
-      this.schedule(settings.followupPollIntervalSeconds * 1000);
+      const now = this.now();
+      if (this.quotaBackoffUntil > now) {
+        this.schedule(this.quotaBackoffUntil - now);
+        return;
+      }
+      const nextDelayMs = this.computeNextDelayMs(active, settings.followupPollIntervalSeconds, now);
+      this.schedule(nextDelayMs);
     } catch (error) {
       this.deps.log("读取跟进配置失败", error);
     }
@@ -224,8 +254,24 @@ export class FollowupEngine {
     this.timer.unref?.();
   }
 
+  private computeNextDelayMs(
+    active: readonly FeishuFollowup[],
+    baseSeconds: number,
+    now: number,
+  ): number {
+    let earliest = Number.POSITIVE_INFINITY;
+    for (const followup of active) {
+      const key = `${followup.chatId}\u0000${followup.threadId}`;
+      const intervalMs = resolveFollowupIntervalMs(followup, baseSeconds, now);
+      const lastChecked = this.lastCheckedByGroup.get(key) ?? 0;
+      const remaining = lastChecked > 0 ? Math.max(1000, lastChecked + intervalMs - now) : intervalMs;
+      if (remaining < earliest) earliest = remaining;
+    }
+    return Number.isFinite(earliest) ? earliest : Math.max(1000, baseSeconds * 1000);
+  }
+
   /** One scan. Exposed so tests and the manual refresh action can drive it directly. */
-  async pollOnce(): Promise<void> {
+  async pollOnce(options: { force?: boolean } = {}): Promise<void> {
     if (this.polling) return;
     this.polling = true;
     try {
@@ -235,6 +281,7 @@ export class FollowupEngine {
       const active = state.followups.filter((item) => item.status === "active");
       if (!shouldPollFollowups(settings, active.length)) return;
       if (
+        !options.force &&
         settings.quietHoursEnabled &&
         settings.quietHoursPauseFollowup &&
         isQuietHours(this.now(), settings.quietHoursStart, settings.quietHoursEnd)
@@ -243,6 +290,9 @@ export class FollowupEngine {
       }
 
       const now = this.now();
+      if (!options.force && this.quotaBackoffUntil > now) return;
+      if (options.force) this.quotaBackoffUntil = 0;
+
       const client = this.deps.getClient(settings);
       const myOpenId = await this.resolveOpenId(client, settings, state.meta.myOpenId);
 
@@ -253,49 +303,65 @@ export class FollowupEngine {
         .followups.filter((item) => item.status === "active");
       if (remaining.length === 0) return;
 
-      const byChat = new Map<string, { chatId: string; threadId: string; items: FeishuFollowup[] }>();
+      const byChat = new Map<
+        string,
+        { key: string; chatId: string; threadId: string; items: FeishuFollowup[]; intervalMs: number }
+      >();
       for (const followup of remaining) {
         const key = `${followup.chatId}\u0000${followup.threadId}`;
+        const itemInterval = resolveFollowupIntervalMs(
+          followup,
+          settings.followupPollIntervalSeconds,
+          now,
+        );
         const group = byChat.get(key) ?? {
+          key,
           chatId: followup.chatId,
           threadId: followup.threadId,
           items: [],
+          intervalMs: itemInterval,
         };
         group.items.push(followup);
+        group.intervalMs = Math.min(group.intervalMs, itemInterval);
         byChat.set(key, group);
       }
 
       const maxChats = this.deps.maxChatsPerTick ?? 10;
-      let checked = 0;
+      const dueGroups: Array<{
+        key: string;
+        chatId: string;
+        threadId: string;
+        items: FeishuFollowup[];
+        intervalMs: number;
+      }> = [];
       for (const group of byChat.values()) {
-        if (checked >= maxChats) break;
-        checked += 1;
-        const { chatId, threadId, items } = group;
-        let messages: RawLarkMessage[];
-        try {
-          messages = threadId
-            ? await client.listThreadMessages({ threadId, chatId, pageSize: 50, order: "desc" })
-            : await client.listChatMessages({ chatId, pageSize: 50, order: "desc" });
-        } catch (error) {
-          this.deps.log(`拉取会话 ${chatId} 消息失败`, error);
+        if (dueGroups.length >= maxChats) break;
+        const lastChecked = this.lastCheckedByGroup.get(group.key) ?? 0;
+        if (!options.force && lastChecked > 0 && now - lastChecked < group.intervalMs) {
           continue;
         }
+        dueGroups.push(group);
+      }
 
-        for (const followup of items) {
-          const latest = this.deps.store
-            .snapshot()
-            .followups.find((entry) => entry.id === followup.id);
-          if (!latest || latest.status !== "active") continue;
-          const replies = selectNewReplies(messages, latest, myOpenId);
-          if (replies.length === 0) continue;
-          try {
-            await this.deps.wake(latest.targetAgentId, buildReplyWakeText(latest, replies, now));
-          } catch (error) {
-            this.deps.log(`唤醒会话 ${latest.targetAgentId} 失败`, error);
-            continue;
-          }
-          await this.markReplies(latest.id, replies, now);
+      const threadGroups = dueGroups.filter((group) => group.threadId !== "");
+      const chatGroups = dueGroups.filter((group) => group.threadId === "");
+
+      // Batch-probe multiple non-thread chats with 1 search call when available.
+      let handledChatGroups = false;
+      if (chatGroups.length >= 2 && typeof client.searchMessageIds === "function") {
+        handledChatGroups = await this.pollChatGroupsBatch(client, chatGroups, myOpenId, now);
+      }
+
+      if (!handledChatGroups) {
+        for (const group of chatGroups) {
+          if (this.quotaBackoffUntil > now) break;
+          await this.pollSingleGroup(client, group, myOpenId, now);
         }
+      }
+
+      for (const group of threadGroups) {
+        if (this.quotaBackoffUntil > now) break;
+        await this.pollSingleGroup(client, group, myOpenId, now);
       }
 
       await this.handleLifecycleStops(settings, now);
@@ -305,6 +371,134 @@ export class FollowupEngine {
       });
     } finally {
       this.polling = false;
+    }
+  }
+
+  private async pollChatGroupsBatch(
+    client: LarkClient,
+    groups: ReadonlyArray<{
+      key: string;
+      chatId: string;
+      threadId: string;
+      items: FeishuFollowup[];
+    }>,
+    myOpenId: string,
+    now: number,
+  ): Promise<boolean> {
+    const known = new Set<string>();
+    let minSince = now;
+    for (const group of groups) {
+      for (const item of group.items) {
+        for (const id of item.baselineMessageIds) known.add(id);
+        for (const id of item.seenMessageIds) known.add(id);
+        const anchor = item.lastReplyAt ?? item.createdAt;
+        if (anchor > 0 && anchor < minSince) minSince = anchor;
+      }
+    }
+    const startTime = Math.max(minSince - 2 * 60 * 1000, now - 7 * 24 * 60 * 60 * 1000);
+    let ids: string[];
+    try {
+      ids = await client.searchMessageIds!({
+        chatIds: groups.map((group) => group.chatId),
+        startTime,
+        endTime: now,
+        pageSize: 50,
+        excludeBotSender: true,
+      });
+    } catch (error) {
+      if (isQuotaExceededError(error)) {
+        this.quotaBackoffUntil = now + QUOTA_BACKOFF_MS;
+        this.deps.log("批量探测跟进消息失败（飞书企业本月 API 额度已耗尽，跟进暂停 30 分钟）", error);
+        return true;
+      }
+      this.deps.log("批量探测跟进消息失败，回退逐会话拉取", error);
+      return false;
+    }
+
+    for (const group of groups) this.lastCheckedByGroup.set(group.key, now);
+    const freshIds = ids.filter((id) => id && !known.has(id));
+    if (freshIds.length === 0) return true;
+
+    let fetched: RawLarkMessage[];
+    try {
+      fetched = await client.getMessages(freshIds);
+    } catch (error) {
+      if (isQuotaExceededError(error)) {
+        this.quotaBackoffUntil = now + QUOTA_BACKOFF_MS;
+        this.deps.log("批量拉取跟进新回复失败（飞书企业本月 API 额度已耗尽，跟进暂停 30 分钟）", error);
+        return true;
+      }
+      this.deps.log("批量拉取跟进新回复失败，回退逐会话拉取", error);
+      return false;
+    }
+
+    const byChatId = new Map<string, RawLarkMessage[]>();
+    for (const message of fetched) {
+      if (!message.chatId) continue;
+      const list = byChatId.get(message.chatId) ?? [];
+      list.push(message);
+      byChatId.set(message.chatId, list);
+    }
+
+    for (const group of groups) {
+      const messages = byChatId.get(group.chatId) ?? [];
+      if (messages.length === 0) continue;
+      await this.deliverGroupReplies(group.items, messages, myOpenId, now);
+    }
+    return true;
+  }
+
+  private async pollSingleGroup(
+    client: LarkClient,
+    group: { key: string; chatId: string; threadId: string; items: FeishuFollowup[] },
+    myOpenId: string,
+    now: number,
+  ): Promise<void> {
+    const { key, chatId, threadId, items } = group;
+    let minAnchor = now;
+    for (const item of items) {
+      const anchor = item.lastReplyAt ?? item.createdAt;
+      if (anchor > 0 && anchor < minAnchor) minAnchor = anchor;
+    }
+    const startTime = Math.max(minAnchor - 2 * 60 * 1000, now - 7 * 24 * 60 * 60 * 1000);
+    let messages: RawLarkMessage[];
+    try {
+      messages = threadId
+        ? await client.listThreadMessages({ threadId, chatId, pageSize: 20, order: "desc" })
+        : await client.listChatMessages({ chatId, pageSize: 20, order: "desc", startTime });
+    } catch (error) {
+      if (isQuotaExceededError(error)) {
+        this.quotaBackoffUntil = now + QUOTA_BACKOFF_MS;
+        this.deps.log(`拉取会话 ${chatId} 消息失败（飞书企业本月 API 额度已耗尽，跟进暂停 30 分钟）`, error);
+        return;
+      }
+      this.deps.log(`拉取会话 ${chatId} 消息失败`, error);
+      return;
+    }
+    this.lastCheckedByGroup.set(key, now);
+    await this.deliverGroupReplies(items, messages, myOpenId, now);
+  }
+
+  private async deliverGroupReplies(
+    items: readonly FeishuFollowup[],
+    messages: readonly RawLarkMessage[],
+    myOpenId: string,
+    now: number,
+  ): Promise<void> {
+    for (const followup of items) {
+      const latest = this.deps.store
+        .snapshot()
+        .followups.find((entry) => entry.id === followup.id);
+      if (!latest || latest.status !== "active") continue;
+      const replies = selectNewReplies(messages, latest, myOpenId);
+      if (replies.length === 0) continue;
+      try {
+        await this.deps.wake(latest.targetAgentId, buildReplyWakeText(latest, replies, now));
+      } catch (error) {
+        this.deps.log(`唤醒会话 ${latest.targetAgentId} 失败`, error);
+        continue;
+      }
+      await this.markReplies(latest.id, replies, now);
     }
   }
 

@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { resolveLarkInvocation } from "./lark-command.ts";
-import type { ChatKind, RawLarkMessage } from "../shared/types.ts";
+import type { ApiCallMethod, ChatKind, RawLarkMessage } from "../shared/types.ts";
 
 /**
  * A thin, read-only wrapper over the official `lark-cli`.
@@ -24,7 +24,14 @@ export type LarkRunner = (
 
 export const DEFAULT_LARK_TIMEOUT_MS = 25_000;
 
-export type LarkCliErrorCode = "spawn" | "exec" | "timeout";
+export type LarkCliErrorCode = "spawn" | "exec" | "timeout" | "quota";
+
+/** True when Feishu rejected the call because the tenant's monthly API quota is exhausted. */
+export function isQuotaExceededError(error: unknown): boolean {
+  if (error instanceof LarkCliError && error.code === "quota") return true;
+  const text = error instanceof Error ? error.message : String(error ?? "");
+  return /99991403|quota has been exceeded|API call quota/i.test(text);
+}
 
 /** A failed `lark-cli` call, classified so the UI can tell a path problem from a login problem. */
 export class LarkCliError extends Error {
@@ -112,12 +119,20 @@ export function createExecFileRunner(options: ExecFileRunnerOptions = {}): LarkR
     });
 }
 
+export interface ApiCallEvent {
+  method: ApiCallMethod;
+  count: number;
+  quotaExceeded?: boolean;
+}
+
 export interface LarkClientConfig {
   cliPath: string;
   /** Empty means the call carries no `--profile` and lark-cli uses its default profile. */
   profile: string;
   runner?: LarkRunner;
   timeoutMs?: number;
+  /** Optional hook invoked whenever a quota-bearing Feishu OpenAPI call is made. */
+  onApiCall?: (event: ApiCallEvent) => void;
 }
 
 export interface LarkIdentity {
@@ -149,12 +164,19 @@ export interface ListChatMessagesInput {
 
 export interface SearchMessagesInput {
   query?: string;
+  chatIds?: readonly string[];
   chatType?: "p2p" | "group";
   isAtMe?: boolean;
   startTime?: number;
   endTime?: number;
   pageSize?: number;
   excludeBotSender?: boolean;
+}
+
+export interface BotChatCheckResult {
+  inChat: boolean;
+  chatName: string;
+  reason: string;
 }
 
 export interface ListThreadMessagesInput {
@@ -188,6 +210,16 @@ export interface LarkClient {
    */
   listThreadMessages(input: ListThreadMessagesInput): Promise<RawLarkMessage[]>;
   searchMessages(input: SearchMessagesInput): Promise<RawLarkMessage[]>;
+  /**
+   * Low-cost raw search: calls `POST /open-apis/im/v1/messages/search` directly
+   * and returns only `message_id[]`, skipping automatic `mget` and `chats/batch_query`.
+   */
+  searchMessageIds?(input: SearchMessagesInput): Promise<string[]>;
+  /**
+   * Verifies that the app bot is a member of `chatId` (required for zero-quota
+   * `im.message.receive_v1` event delivery).
+   */
+  checkBotInChat?(chatId: string): Promise<BotChatCheckResult>;
   /** Returns null when the read-status endpoint is unavailable; callers must not depend on it. */
   getMessagesReadStatus(messageIds: readonly string[]): Promise<Map<string, boolean> | null>;
 }
@@ -254,8 +286,16 @@ function readString(source: Record<string, unknown>, ...keys: string[]): string 
 function unwrapEnvelope(parsed: unknown): unknown {
   if (!isRecord(parsed)) return parsed;
   if (parsed.ok === false) {
-    const error = isRecord(parsed.error) ? readString(parsed.error, "message", "msg") : "";
-    throw new Error(error || "lark-cli reported a failed call");
+    const error = isRecord(parsed.error) ? parsed.error : {};
+    const code = typeof error.code === "number" ? error.code : 0;
+    const message = readString(error, "message", "msg");
+    if (code === 99991403 || /99991403|quota has been exceeded/i.test(message)) {
+      throw new LarkCliError(
+        message || "飞书企业本月 API 调用额度已用尽（99991403）",
+        "quota",
+      );
+    }
+    throw new Error(message || "lark-cli reported a failed call");
   }
   return "data" in parsed ? parsed.data : parsed;
 }
@@ -328,6 +368,13 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
   const profile = (config.profile ?? "").trim();
   const timeoutMs = config.timeoutMs ?? DEFAULT_LARK_TIMEOUT_MS;
   const runner = config.runner ?? createExecFileRunner();
+  const reportApi = (method: ApiCallMethod, count = 1, quotaExceeded = false) => {
+    try {
+      config.onApiCall?.({ method, count, quotaExceeded });
+    } catch {
+      // metrics must never break API calls
+    }
+  };
 
   const profileArgs = (): string[] => {
     const args: string[] = [];
@@ -341,9 +388,22 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
     return args;
   };
 
-  const run = async (args: string[]): Promise<unknown> => {
-    const { stdout } = await runner(cliPath, args, { timeoutMs });
-    return unwrapEnvelope(extractJson(stdout));
+  const botArgs = (): string[] => {
+    const args = profileArgs();
+    args.push("--as", "bot");
+    return args;
+  };
+
+  const run = async (args: string[], metricMethod?: ApiCallMethod): Promise<unknown> => {
+    try {
+      const { stdout } = await runner(cliPath, args, { timeoutMs });
+      const data = unwrapEnvelope(extractJson(stdout));
+      if (metricMethod) reportApi(metricMethod, 1, false);
+      return data;
+    } catch (error) {
+      if (metricMethod) reportApi(metricMethod, 1, isQuotaExceededError(error));
+      throw error;
+    }
   };
 
   const parseIdentity = (data: unknown): LarkIdentity => {
@@ -374,7 +434,7 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
   const getChatInfo = async (chatId: string): Promise<LarkChatInfo> => {
     const id = chatId.trim();
     if (!id) throw new Error("getChatInfo needs chatId");
-    const data = await run([...baseArgs(), "im", "chats", "get", "--chat-id", id, "--json"]);
+    const data = await run([...baseArgs(), "im", "chats", "get", "--chat-id", id, "--json"], "chatInfo");
     const record = isRecord(data) ? data : {};
     return {
       chatMode: readString(record, "chat_mode", "chatMode"),
@@ -383,19 +443,43 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
     };
   };
 
+  const checkBotInChat = async (chatId: string): Promise<BotChatCheckResult> => {
+    const id = chatId.trim();
+    if (!id) return { inChat: false, chatName: "", reason: "缺少群 chat_id" };
+    try {
+      const data = await run([...botArgs(), "im", "chats", "get", "--chat-id", id, "--json"], "botCheck");
+      const record = isRecord(data) ? data : {};
+      return {
+        inChat: true,
+        chatName: readString(record, "name", "chat_name"),
+        reason: "",
+      };
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return {
+        inChat: false,
+        chatName: "",
+        reason: detail.slice(0, 300),
+      };
+    }
+  };
+
   const getMessages = async (messageIds: readonly string[]): Promise<RawLarkMessage[]> => {
     const ids = messageIds.map((id) => id.trim()).filter(Boolean);
     if (ids.length === 0) return [];
     const messages: RawLarkMessage[] = [];
     for (const group of chunk(ids, 50)) {
-      const data = await run([
-        ...baseArgs(),
-        "im",
-        "+messages-mget",
-        "--message-ids",
-        group.join(","),
-        "--json",
-      ]);
+      const data = await run(
+        [
+          ...baseArgs(),
+          "im",
+          "+messages-mget",
+          "--message-ids",
+          group.join(","),
+          "--json",
+        ],
+        "mget",
+      );
       const record = isRecord(data) ? data : {};
       const items = Array.isArray(data)
         ? data
@@ -422,7 +506,7 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
     args.push("--page-size", String(Math.min(Math.max(input.pageSize ?? 50, 1), 50)));
     args.push("--no-reactions", "--format", "json");
 
-    const data = await run(args);
+    const data = await run(args, "listChat");
     const record = isRecord(data) ? data : {};
     return normalizeMessages(record.messages);
   };
@@ -434,9 +518,10 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
     const args = [...baseArgs(), "im", "+threads-messages-list", "--thread", threadId];
     args.push("--order", input.order ?? "desc");
     args.push("--page-size", String(Math.min(Math.max(input.pageSize ?? 50, 1), 50)));
-    args.push("--format", "json");
+    // Always skip reaction batch queries: otherwise a 50-message thread poll fires up to 3 extra API calls.
+    args.push("--no-reactions", "--format", "json");
 
-    const data = await run(args);
+    const data = await run(args, "listThread");
     const record = isRecord(data) ? data : {};
     return normalizeMessages(record.messages).map((message) => ({
       ...message,
@@ -445,10 +530,58 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
     }));
   };
 
+  const searchMessageIds = async (input: SearchMessagesInput): Promise<string[]> => {
+    const filter: Record<string, unknown> = {};
+    const chatIds = (input.chatIds ?? []).map((id) => id.trim()).filter(Boolean);
+    if (chatIds.length > 0) filter.chat_ids = chatIds;
+    if (input.chatType) filter.chat_type = input.chatType;
+    if (input.isAtMe) filter.is_at_me = true;
+    if (input.excludeBotSender) filter.exclude_from_types = ["bot"];
+    if (input.startTime || input.endTime) {
+      const range: Record<string, string> = {};
+      if (input.startTime) range.start_time = formatLarkTime(input.startTime);
+      if (input.endTime) range.end_time = formatLarkTime(input.endTime);
+      filter.time_range = range;
+    }
+    const pageSize = String(Math.min(Math.max(input.pageSize ?? 50, 1), 50));
+    const body = { query: (input.query ?? "").trim(), filter };
+    const args = [
+      ...baseArgs(),
+      "api",
+      "POST",
+      "/open-apis/im/v1/messages/search",
+      "--params",
+      JSON.stringify({ page_size: pageSize }),
+      "--data",
+      JSON.stringify(body),
+    ];
+    const data = await run(args, "search");
+    const record = isRecord(data) ? data : {};
+    const rawItems = Array.isArray(data)
+      ? data
+      : Array.isArray(record.items)
+        ? record.items
+        : Array.isArray(record.messages)
+          ? record.messages
+          : [];
+    const ids: string[] = [];
+    for (const entry of rawItems) {
+      if (typeof entry === "string" && entry.trim()) {
+        ids.push(entry.trim());
+      } else if (isRecord(entry)) {
+        const id = readString(entry, "message_id", "messageId", "id");
+        if (id) ids.push(id);
+      }
+    }
+    return [...new Set(ids)];
+  };
+
   const searchMessages = async (input: SearchMessagesInput): Promise<RawLarkMessage[]> => {
     const args = [...baseArgs(), "im", "+messages-search"];
     const query = (input.query ?? "").trim();
     if (query) args.push("--query", query);
+    const chatIds = (input.chatIds ?? []).map((id) => id.trim()).filter(Boolean);
+    if (chatIds.length > 0) args.push("--chat-id", chatIds.join(","));
     if (input.chatType) args.push("--chat-type", input.chatType);
     if (input.isAtMe) args.push("--is-at-me");
     if (input.startTime) args.push("--start", formatLarkTime(input.startTime));
@@ -457,7 +590,7 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
     args.push("--page-size", String(Math.min(Math.max(input.pageSize ?? 50, 1), 50)));
     args.push("--no-reactions", "--format", "json");
 
-    const data = await run(args);
+    const data = await run(args, "search");
     const record = isRecord(data) ? data : {};
     return normalizeMessages(record.messages, input.chatType ?? "unknown");
   };
@@ -495,10 +628,12 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
     whoami,
     autoIdentity,
     getChatInfo,
+    checkBotInChat,
     getMessages,
     listChatMessages,
     listThreadMessages,
     searchMessages,
+    searchMessageIds,
     getMessagesReadStatus,
   };
 }

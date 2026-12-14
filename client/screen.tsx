@@ -1061,6 +1061,29 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
         </View>
       ) : null}
 
+      {state.apiMetrics.lastQuotaErrorAt !== null &&
+      Date.now() - state.apiMetrics.lastQuotaErrorAt < 30 * 60 * 1000 ? (
+        <View
+          style={{
+            marginHorizontal: horizontalPad,
+            marginBottom: 10,
+            padding: 10,
+            borderRadius: 10,
+            backgroundColor: theme.colors.surface2,
+            borderWidth: 1,
+            borderColor: theme.colors.statusDanger,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+          }}
+        >
+          <Icon name="AlertTriangle" size={14} color={theme.colors.statusDanger} />
+          <Text style={{ color: theme.colors.statusDanger, fontSize: 12, flex: 1 }}>
+            飞书企业本月 API 额度已耗尽（99991403），轮询已自动熔断退避 30 分钟
+          </Text>
+        </View>
+      ) : null}
+
       {state.quietHours.enabled && state.quietHours.active ? (
         <View
           style={{
@@ -1082,6 +1105,37 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
           </Text>
         </View>
       ) : null}
+
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: 6,
+          paddingHorizontal: horizontalPad,
+          paddingBottom: 8,
+        }}
+      >
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+          今日 API：{state.apiMetrics.todayTotal} 次（收件箱 {state.apiMetrics.bySource.inbox} · 跟进 {state.apiMetrics.bySource.followup}）
+        </Text>
+        {state.groupBindings.some((item) => item.enabled) ? (
+          <Text
+            style={{
+              color:
+                state.botEvents.status === "ready"
+                  ? theme.colors.statusSuccess
+                  : state.botEvents.status === "error"
+                    ? theme.colors.statusDanger
+                    : theme.colors.foregroundMuted,
+              fontSize: 11,
+            }}
+          >
+            群事件流：{state.botEvents.status === "ready" ? "在线（0 额度）" : state.botEvents.message}
+          </Text>
+        ) : null}
+      </View>
 
       <View
         style={{
@@ -1374,7 +1428,7 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
         <Modal.Content scrollable>
           <View style={{ gap: 12 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-              把「{bindingTarget?.chatName || shortId(bindingTarget?.chatId ?? "")}」和一个固定会话长期绑定。绑定后新消息照常进入收件箱，并按下面开关自动唤醒该会话。
+              把「{bindingTarget?.chatName || shortId(bindingTarget?.chatId ?? "")}」和一个固定会话长期绑定。群绑定仅支持 0 API 额度的机器人事件推送：必须先将飞书应用机器人拉入该群，保存时会自动校验，机器人不在群内将不允许绑定。
             </Text>
             <ToggleLine
               theme={theme}
@@ -1392,7 +1446,7 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
             <ToggleLine
               theme={theme}
               label="未 @我 也进收件箱并唤醒"
-              hint="开启后会额外定向拉取这个群的最新消息。"
+              hint="通过机器人事件实时推送，不消耗飞书 API 额度。"
               value={bindingAll}
               onChange={setBindingAll}
             />

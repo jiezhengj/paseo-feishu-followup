@@ -81,6 +81,41 @@ export const connectionSchema = z.object({
   checkedAt: z.number(),
 });
 
+export const apiMetricsSchema = z.object({
+  date: z.string(),
+  todayTotal: z.number().int().nonnegative(),
+  bySource: z.object({
+    inbox: z.number().int().nonnegative(),
+    followup: z.number().int().nonnegative(),
+    manual: z.number().int().nonnegative(),
+    other: z.number().int().nonnegative(),
+  }),
+  byMethod: z.object({
+    search: z.number().int().nonnegative(),
+    mget: z.number().int().nonnegative(),
+    listChat: z.number().int().nonnegative(),
+    listThread: z.number().int().nonnegative(),
+    chatInfo: z.number().int().nonnegative(),
+    botCheck: z.number().int().nonnegative(),
+  }),
+  lastQuotaErrorAt: z.number().nullable(),
+  recentDays: z.array(
+    z.object({
+      date: z.string(),
+      total: z.number().int().nonnegative(),
+    }),
+  ),
+});
+
+export const botEventStatusSchema = z.enum(["idle", "connecting", "ready", "error"]);
+
+export const botEventsSchema = z.object({
+  status: botEventStatusSchema,
+  message: z.string(),
+  eventsReceived: z.number().int().nonnegative(),
+  lastEventAt: z.number().nullable(),
+});
+
 export const publicStateSchema = z.object({
   followups: z.array(followupSchema),
   inboxItems: z.array(inboxItemSchema),
@@ -103,12 +138,16 @@ export const publicStateSchema = z.object({
     start: z.string(),
     end: z.string(),
   }),
+  apiMetrics: apiMetricsSchema,
+  botEvents: botEventsSchema,
 });
 
 export type PublicFollowup = z.infer<typeof followupSchema>;
 export type PublicInboxItem = z.infer<typeof inboxItemSchema>;
 export type PublicMutedChat = z.infer<typeof mutedChatSchema>;
 export type PublicGroupBinding = z.infer<typeof groupBindingSchema>;
+export type PublicApiMetrics = z.infer<typeof apiMetricsSchema>;
+export type PublicBotEvents = z.infer<typeof botEventsSchema>;
 export type PublicState = z.infer<typeof publicStateSchema>;
 
 export const triageProfileSchema = z.object({

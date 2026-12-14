@@ -22,7 +22,13 @@ import {
   unmuteChat,
   upsertGroupBinding,
 } from "../shared/contracts.ts";
-import type { PublicGroupBinding, PublicState, TriageOptions } from "../shared/contracts.ts";
+import type {
+  PublicApiMetrics,
+  PublicBotEvents,
+  PublicGroupBinding,
+  PublicState,
+  TriageOptions,
+} from "../shared/contracts.ts";
 import { formatClock, shortId } from "./format.ts";
 import {
   SubagentToggle,
@@ -250,6 +256,8 @@ function Form({
   const [muted, setMuted] = useState<PublicState["mutedChats"]>([]);
   const [bindings, setBindings] = useState<PublicGroupBinding[]>([]);
   const [groups, setGroups] = useState<Array<{ chatId: string; chatName: string }>>([]);
+  const [apiMetrics, setApiMetrics] = useState<PublicApiMetrics | null>(null);
+  const [botEvents, setBotEvents] = useState<PublicBotEvents | null>(null);
   const [triageOptions, setTriageOptions] = useState<TriageOptions | null>(null);
   const [bindingDraft, setBindingDraft] = useState({
     chatId: "",
@@ -319,6 +327,8 @@ function Form({
   const applyState = (next: PublicState) => {
     setMuted(next.mutedChats);
     setBindings(next.groupBindings);
+    setApiMetrics(next.apiMetrics);
+    setBotEvents(next.botEvents);
     const seen = new Map<string, string>();
     for (const item of next.inboxItems) {
       if (item.chatType === "group" && item.chatId && !seen.has(item.chatId)) {
@@ -499,6 +509,58 @@ function Form({
               </>
             ) : null}
           </SurfaceCard>
+
+          {apiMetrics ? (
+            <SurfaceCard theme={theme}>
+              <SettingsRow
+                label="今日飞书 API 调用"
+                hint={`收件箱 ${apiMetrics.bySource.inbox} · 跟进 ${apiMetrics.bySource.followup} · 手动 ${apiMetrics.bySource.manual}（搜索 ${apiMetrics.byMethod.search} / mget ${apiMetrics.byMethod.mget} / 列表 ${apiMetrics.byMethod.listChat + apiMetrics.byMethod.listThread}）`}
+              >
+                <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                  {apiMetrics.todayTotal} 次
+                </Text>
+              </SettingsRow>
+              {apiMetrics.lastQuotaErrorAt ? (
+                <>
+                  <Hairline theme={theme} />
+                  <SettingsRow
+                    label="额度状态"
+                    error="检测到飞书企业本月 API 额度耗尽（99991403），轮询已自动退避 30 分钟"
+                  />
+                </>
+              ) : null}
+              {botEvents ? (
+                <>
+                  <Hairline theme={theme} />
+                  <SettingsRow
+                    label="群绑定机器人事件流（0 额度）"
+                    hint={botEvents.message}
+                  >
+                    <Text
+                      style={{
+                        color:
+                          botEvents.status === "ready"
+                            ? theme.colors.statusSuccess
+                            : botEvents.status === "error"
+                              ? theme.colors.statusDanger
+                              : theme.colors.foregroundMuted,
+                        fontSize: 12,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {botEvents.status === "ready"
+                        ? `在线（已收 ${botEvents.eventsReceived} 条）`
+                        : botEvents.status === "connecting"
+                          ? "连接中"
+                          : botEvents.status === "error"
+                            ? "异常"
+                            : "待机"}
+                    </Text>
+                  </SettingsRow>
+                </>
+              ) : null}
+            </SurfaceCard>
+          ) : null}
 
           <SurfaceCard theme={theme}>
             <SettingsSwitch
@@ -892,7 +954,7 @@ function Form({
         <Modal.Content scrollable>
           <View style={{ gap: 10 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-              绑定后，群消息照常留痕在收件箱，并按下面的开关自动唤醒目标会话。回复模式仅控制提示词指引，插件永不代发消息。
+              群绑定仅支持 0 API 额度的机器人事件推送：必须先将飞书应用机器人拉入该群，保存时会自动校验，未拉入机器人的群不允许绑定。回复模式仅控制提示词指引，插件永不代发消息。
             </Text>
             {groups.filter((g) => !bindings.some((b) => b.chatId === g.chatId)).slice(0, 12).map((g) => (
               <SettingsAction key={g.chatId} label={g.chatName} actionLabel={bindingDraft.chatId === g.chatId ? "已选" : "选择"} onPress={() => setBindingDraft((c) => ({ ...c, chatId: g.chatId, chatName: g.chatName }))} />
