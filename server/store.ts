@@ -109,6 +109,7 @@ function coerceFollowup(value: unknown): FeishuFollowup | null {
     status: oneOf(value.status, FOLLOWUP_STATUSES, "closed"),
     timeoutNotifiedAt: nullableNumber(value.timeoutNotifiedAt),
     closedAt: nullableNumber(value.closedAt),
+    botBacked: value.botBacked === true,
   };
 }
 
@@ -193,6 +194,10 @@ function coerceChatCache(value: unknown): Record<string, ChatCacheEntry> {
         chatMode: stringOf(raw.chatMode),
         groupMessageType: stringOf(raw.groupMessageType),
         cachedAt: numberOf(raw.cachedAt),
+        ...(typeof raw.botInChat === "boolean" ? { botInChat: raw.botInChat } : {}),
+        ...(typeof raw.botCheckedAt === "number" && Number.isFinite(raw.botCheckedAt)
+          ? { botCheckedAt: raw.botCheckedAt }
+          : {}),
       },
     ]);
   }

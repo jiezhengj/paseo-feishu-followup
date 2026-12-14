@@ -2,6 +2,10 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type { FeishuSettingsValues } from "../shared/settings.ts";
 import type { BotEventState, RawLarkMessage } from "../shared/types.ts";
 import {
+  buildReplyWakeText,
+  selectNewReplies,
+} from "./followup-engine.ts";
+import {
   bindingShouldTrigger,
   buildBindingWakePrompt,
   isBotMessage,
@@ -144,18 +148,22 @@ export class BotEventEngine {
     try {
       await this.deps.store.load();
       const settings = await this.deps.getSettings();
-      const enabledBindings = this.deps.store
-        .snapshot()
-        .groupBindings.filter((binding) => binding.enabled && binding.targetAgentId.trim() !== "");
+      const snapshot = this.deps.store.snapshot();
+      const enabledBindings = snapshot.groupBindings.filter(
+        (binding) => binding.enabled && binding.targetAgentId.trim() !== "",
+      );
+      const activeBotFollowups = snapshot.followups.filter(
+        (item) => item.status === "active" && item.botBacked === true,
+      );
 
-      if (enabledBindings.length === 0) {
+      if (enabledBindings.length === 0 && activeBotFollowups.length === 0) {
         this.clearReconnect();
         this.stopChild();
         this.activeConfigKey = "";
         this.retryAttempt = 0;
         this.updateState({
           status: "idle",
-          message: "未启用群绑定，机器人事件监听待机（0 API 额度）",
+          message: "未启用群绑定或机器人群跟进，事件监听待机（0 API 额度）",
         });
         return;
       }
@@ -192,32 +200,68 @@ export class BotEventEngine {
     const myOpenId = state.meta.myOpenId.trim();
     if (myOpenId !== "" && message.senderId === myOpenId) return false;
 
+    let deliveredAny = false;
+
+    // 1) Deliver to active bot-backed follow-ups for this group / thread (0 API calls).
+    const matchingFollowups = state.followups.filter(
+      (item) =>
+        item.status === "active" &&
+        item.botBacked === true &&
+        item.chatId === message.chatId,
+    );
+    for (const followup of matchingFollowups) {
+      const replies = selectNewReplies([message], followup, myOpenId);
+      if (replies.length === 0) continue;
+      try {
+        await this.deps.wake(followup.targetAgentId, buildReplyWakeText(followup, replies, now));
+      } catch (error) {
+        this.deps.log(`机器人事件唤醒跟进会话失败：${followup.targetAgentId}`, error);
+        continue;
+      }
+      deliveredAny = true;
+      await this.deps.store.update((draft) => {
+        const target = draft.followups.find((entry) => entry.id === followup.id);
+        if (target) {
+          target.seenMessageIds = [
+            ...new Set([...target.seenMessageIds, message.messageId]),
+          ].slice(-200);
+          target.replyCount += 1;
+          target.lastReplyAt = now;
+          target.updatedAt = now;
+        }
+        draft.seenMessageIds = [
+          ...new Set([...draft.seenMessageIds, message.messageId]),
+        ].slice(-3000);
+      });
+    }
+
+    // 2) Deliver to enabled group bindings (skip if muted or already delivered to inbox).
     const mutedChats = pruneMutedChats(state.mutedChats, now);
-    if (mutedChats.some((item) => item.chatId === message.chatId)) return false;
+    if (mutedChats.some((item) => item.chatId === message.chatId)) return deliveredAny;
 
     const binding = state.groupBindings.find(
       (candidate) => candidate.enabled && candidate.chatId === message.chatId,
     );
-    if (!binding) return false;
+    if (!binding) return deliveredAny;
 
     const known = new Set([
       ...state.inboxItems.map((item) => item.messageId),
       ...state.seenMessageIds,
     ]);
-    if (known.has(message.messageId)) return false;
+    if (known.has(message.messageId)) return deliveredAny;
 
     const enriched: RawLarkMessage = {
       ...message,
       chatName: message.chatName || binding.chatName || state.chatCache[message.chatId]?.name || "",
     };
     const item = toInboxItem(enriched, now);
-    if (!bindingShouldTrigger(binding, item)) return false;
+    if (!bindingShouldTrigger(binding, item)) return deliveredAny;
 
     try {
       await this.deps.wake(binding.targetAgentId, buildBindingWakePrompt(item, binding));
     } catch (error) {
       this.deps.log(`机器人事件唤起绑定会话失败：${binding.chatId}`, error);
-      return false;
+      return deliveredAny;
     }
 
     item.dispatchedAt = now;

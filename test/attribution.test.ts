@@ -29,6 +29,7 @@ function followup(overrides: Partial<PublicFollowup> = {}): PublicFollowup {
     status: "active",
     timeoutNotifiedAt: null,
     closedAt: null,
+    botBacked: false,
     ...overrides,
   };
 }

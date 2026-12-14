@@ -53,6 +53,8 @@ export interface FeishuFollowup {
   status: FollowupStatus;
   timeoutNotifiedAt: number | null;
   closedAt: number | null;
+  /** True when the app bot is in this group and replies arrive via zero-quota bot events. */
+  botBacked?: boolean;
 }
 
 export type InboxPriority = "high" | "medium" | "low";
@@ -139,6 +141,9 @@ export interface ChatCacheEntry {
   chatMode: string;
   groupMessageType: string;
   cachedAt: number;
+  /** Cached result of `checkBotInChat`, avoiding repeated bot membership probes. */
+  botInChat?: boolean;
+  botCheckedAt?: number;
 }
 
 export type ApiCallSource = "inbox" | "followup" | "manual" | "other";

@@ -259,8 +259,13 @@ export class FollowupEngine {
     baseSeconds: number,
     now: number,
   ): number {
+    // Only poll-based follow-ups need frequent wakes; bot-backed ones only need periodic timeout checks.
+    const pollable = active.filter((item) => !item.botBacked);
+    if (pollable.length === 0) {
+      return Math.max(1000, Math.max(baseSeconds, 600) * 1000);
+    }
     let earliest = Number.POSITIVE_INFINITY;
-    for (const followup of active) {
+    for (const followup of pollable) {
       const key = `${followup.chatId}\u0000${followup.threadId}`;
       const intervalMs = resolveFollowupIntervalMs(followup, baseSeconds, now);
       const lastChecked = this.lastCheckedByGroup.get(key) ?? 0;
@@ -308,6 +313,8 @@ export class FollowupEngine {
         { key: string; chatId: string; threadId: string; items: FeishuFollowup[]; intervalMs: number }
       >();
       for (const followup of remaining) {
+        // Bot-backed group/thread follow-ups are delivered in real time by BotEventEngine (0 API calls).
+        if (followup.botBacked) continue;
         const key = `${followup.chatId}\u0000${followup.threadId}`;
         const itemInterval = resolveFollowupIntervalMs(
           followup,

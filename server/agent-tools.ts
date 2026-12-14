@@ -28,6 +28,7 @@ export const FEISHU_SYSTEM_PROMPT = [
   "自动跟进只在本轮结束时补建；同一会话若已有别的会话的活跃跟进，会转给最新发消息的会话，所以不必自己抢。",
   "跟进只通过官方 lark-cli 的只读命令监听消息；当用户把飞书消息派发给你接管或授权回复时，可直接通过 lark-cli 回复对方，但务必在回复开头注明 AI 分身身份（如「我是某某的 AI 分身」），并在本会话汇报已发内容。",
   "用户问起飞书跟进或收件箱时，用 list_feishu_followups 和 list_feishu_inbox 读取，不要猜测内容。",
+  "飞书 API 额度纪律：调用 lark-cli 读取消息（+chat-messages-list / +threads-messages-list / +messages-search）时务必带上 --no-reactions 并合理限制 --page-size（如 10～20），禁止在对话内循环轮询飞书；单向向群推送通知、日报或告警时，优先使用群自定义机器人 Webhook（不计入企业月度 API 额度）。",
 ].join("\n");
 
 function followupLine(followup: FeishuFollowup): string {

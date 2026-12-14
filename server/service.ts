@@ -88,6 +88,7 @@ function toPublicFollowup(followup: FeishuFollowup) {
     status: followup.status,
     timeoutNotifiedAt: followup.timeoutNotifiedAt,
     closedAt: followup.closedAt,
+    botBacked: followup.botBacked === true,
   };
 }
 
@@ -130,6 +131,9 @@ export function toTriageProfile(entry: unknown): PublicTriageProfile | null {
     notes: text(record.notes),
   };
 }
+
+/** Cache TTL for chat metadata & bot membership checks (24h). */
+const CHAT_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
 /** The daemon rejects fetch_agents pages larger than this. */
 const AGENT_TARGET_PAGE_LIMIT = 200;
@@ -632,6 +636,81 @@ export class FeishuFollowupService {
     return { ok: true, message: parts.join("，") || "没有需要检查的内容", state: await this.state() };
   }
 
+  /** Reads chat metadata from 24h local cache before hitting Feishu `chats/get`. */
+  private async getCachedChatInfo(
+    client: LarkClient,
+    chatId: string,
+    now: number,
+  ): Promise<{ chatMode: string; name: string; groupMessageType: string } | null> {
+    await this.store.load();
+    const cached = this.store.snapshot().chatCache[chatId];
+    if (
+      cached &&
+      now - cached.cachedAt < CHAT_CACHE_TTL_MS &&
+      (cached.chatMode !== "" || cached.name !== "")
+    ) {
+      return {
+        chatMode: cached.chatMode,
+        name: cached.name,
+        groupMessageType: cached.groupMessageType,
+      };
+    }
+    try {
+      const info = await client.getChatInfo(chatId);
+      await this.store.update((draft) => {
+        const prev = draft.chatCache[chatId];
+        draft.chatCache[chatId] = {
+          name: info.name || prev?.name || "",
+          chatMode: info.chatMode || prev?.chatMode || "",
+          groupMessageType: info.groupMessageType || prev?.groupMessageType || "",
+          cachedAt: now,
+          ...(prev?.botInChat !== undefined ? { botInChat: prev.botInChat } : {}),
+          ...(prev?.botCheckedAt !== undefined ? { botCheckedAt: prev.botCheckedAt } : {}),
+        };
+      });
+      return info;
+    } catch (error) {
+      this.log(`读取会话 ${chatId} 信息失败`, error);
+      return null;
+    }
+  }
+
+  /** Checks whether the app bot is in `chatId`, reusing the 24h cache unless forced. */
+  private async getCachedBotInChat(
+    client: LarkClient,
+    chatId: string,
+    now: number,
+    forceRefresh = false,
+  ): Promise<{ inChat: boolean; chatName: string; reason: string }> {
+    if (typeof client.checkBotInChat !== "function") {
+      return { inChat: false, chatName: "", reason: "" };
+    }
+    await this.store.load();
+    const cached = this.store.snapshot().chatCache[chatId];
+    if (
+      !forceRefresh &&
+      cached &&
+      typeof cached.botInChat === "boolean" &&
+      typeof cached.botCheckedAt === "number" &&
+      now - cached.botCheckedAt < CHAT_CACHE_TTL_MS
+    ) {
+      return { inChat: cached.botInChat, chatName: cached.name, reason: "" };
+    }
+    const result = await client.checkBotInChat(chatId);
+    await this.store.update((draft) => {
+      const prev = draft.chatCache[chatId];
+      draft.chatCache[chatId] = {
+        name: result.chatName || prev?.name || "",
+        chatMode: prev?.chatMode || (result.inChat ? "group" : ""),
+        groupMessageType: prev?.groupMessageType || "",
+        cachedAt: prev?.cachedAt || now,
+        botInChat: result.inChat,
+        botCheckedAt: now,
+      };
+    });
+    return result;
+  }
+
   async watch(input: WatchFollowupInput): Promise<{ followup: FeishuFollowup; state: PublicState }> {
     const settings = await this.settings();
     const chatId = input.chatId.trim();
@@ -639,6 +718,7 @@ export class FeishuFollowupService {
     const targetAgentId = input.targetAgentId.trim();
     if (!targetAgentId) throw new Error("缺少目标会话 id");
 
+    const now = this.now();
     const threadId = (input.threadId ?? "").trim();
     const client = this.clientFor(settings);
     const messages = threadId
@@ -647,20 +727,13 @@ export class FeishuFollowupService {
     const freshIds = messages
       .filter((message) => (threadId ? message.threadId === threadId : true))
       .map((message) => message.messageId);
-    const baseline = this.inheritedBaseline(chatId, threadId, this.now()) ?? freshIds;
+    const baseline = this.inheritedBaseline(chatId, threadId, now) ?? freshIds;
     const first = messages.find((message) => message.chatId === chatId);
 
-    // lark-cli's message listings omit chat_type and chat_name, so ask the chat
-    // endpoint; any failure keeps the message-derived values.
-    let chatMode = "";
-    let groupName = "";
-    try {
-      const info = await client.getChatInfo(chatId);
-      chatMode = info.chatMode.trim().toLowerCase();
-      groupName = info.name.trim();
-    } catch (error) {
-      this.log(`读取会话 ${chatId} 信息失败，按消息内容推断`, error);
-    }
+    // Reuse 24h chatCache before calling `chats/get`.
+    const info = await this.getCachedChatInfo(client, chatId, now);
+    const chatMode = (info?.chatMode ?? "").trim().toLowerCase();
+    const groupName = (info?.name ?? "").trim();
 
     const chatType: ChatKind =
       chatMode === "p2p"
@@ -668,6 +741,14 @@ export class FeishuFollowupService {
         : chatMode === "group" || chatMode === "topic"
           ? "group"
           : (first?.chatType ?? "unknown");
+
+    // If this is a group (or thread) and the app bot is inside, route replies via zero-quota bot events.
+    let botBacked = false;
+    if (chatType === "group" || threadId !== "") {
+      const botCheck = await this.getCachedBotInChat(client, chatId, now);
+      botBacked = botCheck.inChat;
+    }
+
     const myOpenId = this.store.snapshot().meta.myOpenId.trim();
     const peer =
       chatType === "p2p"
@@ -677,7 +758,6 @@ export class FeishuFollowupService {
           )
         : undefined;
     const chatName = (chatType === "p2p" ? peer?.senderName || first?.chatName : groupName || first?.chatName) ?? "";
-    const now = this.now();
     const followup: FeishuFollowup = {
       id: randomUUID(),
       label: (input.label ?? "").trim() || chatName || chatId,
@@ -697,6 +777,7 @@ export class FeishuFollowupService {
       status: "active",
       timeoutNotifiedAt: null,
       closedAt: null,
+      botBacked,
     };
 
     await this.store.update((draft) => {
@@ -713,6 +794,7 @@ export class FeishuFollowupService {
       draft.seenMessageIds = [...new Set([...draft.seenMessageIds, ...baseline])].slice(-3000);
     });
     await this.followups.sync();
+    await this.botEvents.sync();
     return { followup, state: await this.state() };
   }
 
@@ -736,15 +818,9 @@ export class FeishuFollowupService {
     if (!targetAgentId) return { created: false, reason: "缺少目标会话 id" };
 
     const client = this.clientFor(input.settings);
-    let chatMode = "";
-    let groupMessageType = "";
-    try {
-      const info = await client.getChatInfo(chatId);
-      chatMode = info.chatMode.trim().toLowerCase();
-      groupMessageType = info.groupMessageType.trim().toLowerCase();
-    } catch (error) {
-      this.log(`读取会话 ${chatId} 信息失败，按群聊规则处理`, error);
-    }
+    const info = await this.getCachedChatInfo(client, chatId, this.now());
+    const chatMode = (info?.chatMode ?? "").trim().toLowerCase();
+    const groupMessageType = (info?.groupMessageType ?? "").trim().toLowerCase();
 
     const decision = decideAutoFollow({
       chatMode,
@@ -826,6 +902,7 @@ export class FeishuFollowupService {
       target.updatedAt = now;
     });
     await this.followups.sync();
+    await this.botEvents.sync();
     return {
       ok: found,
       message: found ? "跟进已结束" : "没有找到这条跟进",
@@ -852,6 +929,7 @@ export class FeishuFollowupService {
     if (released === 0) return 0;
     this.log(`持有会话 ${target} 已关闭，释放 ${released} 条跟进`);
     await this.followups.sync();
+    await this.botEvents.sync();
     return released;
   }
 
@@ -863,6 +941,7 @@ export class FeishuFollowupService {
       found = draft.followups.length !== before;
     });
     await this.followups.sync();
+    await this.botEvents.sync();
     return {
       ok: found,
       message: found ? "跟进已删除" : "没有找到这条跟进",
@@ -893,18 +972,24 @@ export class FeishuFollowupService {
     // Baseline = the dispatched messages plus everything older in the same
     // conversation. Without the history half, the first poll treats every
     // existing message as a fresh reply and dumps days of backlog at once.
+    const now = this.now();
     const client = this.clientFor(await this.settings());
     const baselines = new Map<string, string[]>();
+    const botBackedByChat = new Map<string, boolean>();
     for (const [key, group] of groups) {
       const [chatId = "", threadId = ""] = key.split("\u0000");
+      const first = group[0];
       if (!chatId) continue;
       baselines.set(
         key,
         await this.dispatchBaseline(client, chatId, threadId, group.map((item) => item.messageId)),
       );
+      if ((first?.chatType === "group" || threadId !== "") && !botBackedByChat.has(chatId)) {
+        const botCheck = await this.getCachedBotInChat(client, chatId, now);
+        botBackedByChat.set(chatId, botCheck.inChat);
+      }
     }
 
-    const now = this.now();
     let created = 0;
     await this.store.update((draft) => {
       for (const [key, group] of groups) {
@@ -913,6 +998,7 @@ export class FeishuFollowupService {
         if (!first || !chatId) continue;
         const label = first.chatName || chatId;
         const baseline = baselines.get(key) ?? group.map((item) => item.messageId);
+        const botBacked = botBackedByChat.get(chatId) === true;
         const active = draft.followups.find(
           (item) =>
             item.status === "active" && item.chatId === chatId && item.threadId === threadId,
@@ -923,6 +1009,7 @@ export class FeishuFollowupService {
             active.baselineMessageIds = [
               ...new Set([...active.baselineMessageIds, ...baseline]),
             ].slice(-200);
+            if (botBacked) active.botBacked = true;
             active.updatedAt = now;
             continue;
           }
@@ -949,11 +1036,13 @@ export class FeishuFollowupService {
           status: "active",
           timeoutNotifiedAt: null,
           closedAt: null,
+          botBacked,
         });
         created += 1;
       }
     });
     await this.followups.sync();
+    await this.botEvents.sync();
     return created;
   }
 
@@ -1007,6 +1096,7 @@ export class FeishuFollowupService {
       target.updatedAt = now;
     });
     await this.followups.sync();
+    await this.botEvents.sync();
     return {
       ok: found,
       message: found ? "跟进已恢复" : "没有找到这条跟进",
@@ -1086,7 +1176,9 @@ export class FeishuFollowupService {
       const settings = await this.settings();
       const client = this.clientFor(settings, "manual");
       if (typeof client.checkBotInChat === "function") {
-        const check = await client.checkBotInChat(chatId);
+        const cached = this.store.snapshot().chatCache[chatId];
+        // Re-check live if not previously confirmed inChat, so adding the bot takes effect immediately.
+        const check = await this.getCachedBotInChat(client, chatId, now, cached?.botInChat !== true);
         if (!check.inChat) {
           return {
             ok: false,

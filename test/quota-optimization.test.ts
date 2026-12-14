@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
+import { FEISHU_SYSTEM_PROMPT } from "../server/agent-tools.ts";
 import { estimateMonthlyCalls, recordApiMetrics, rollApiMetricsDay } from "../server/api-metrics.ts";
-import { parseBotMessageEvent } from "../server/bot-event-engine.ts";
+import { BotEventEngine, parseBotMessageEvent } from "../server/bot-event-engine.ts";
 import { FollowupEngine, resolveFollowupIntervalMs } from "../server/followup-engine.ts";
 import { InboxEngine, resolveInboxPollDelayMs } from "../server/inbox-engine.ts";
 import {
@@ -14,6 +15,7 @@ import {
   type LarkRunner,
   type SearchMessagesInput,
 } from "../server/lark-client.ts";
+import { FeishuFollowupService } from "../server/service.ts";
 import { createEmptyApiMetrics, FeishuStore } from "../server/store.ts";
 import { followup, larkIdentity, message, settings, tempDir } from "./helpers.ts";
 
@@ -323,3 +325,135 @@ test("api-metrics records counts, rolls over days, and estimates monthly volume"
   const day2Metrics = recordApiMetrics(rolled, { source: "inbox", method: "search", count: 80, now: day2 });
   assert.equal(estimateMonthlyCalls(day2Metrics, day2), 3000);
 });
+
+test("bot-backed group followups are skipped by FollowupEngine polling and woken by BotEventEngine", async () => {
+  const { dir, cleanup } = await tempDir();
+  const wakes: Array<{ agentId: string; text: string }> = [];
+  let listCalls = 0;
+
+  try {
+    const store = new FeishuStore(join(dir, "state.json"), () => NOW);
+    await store.load();
+    await store.update((draft) => {
+      draft.meta.myOpenId = "ou_me";
+      draft.followups = [
+        followup({
+          id: "f_bot",
+          chatId: "oc_bot_group",
+          threadId: "",
+          targetAgentId: "agent_bot_f",
+          createdAt: NOW - 5 * MIN,
+          botBacked: true,
+          baselineMessageIds: ["om_base"],
+        }),
+      ];
+    });
+
+    const pollEngine = new FollowupEngine({
+      store,
+      getSettings: async () => settings(),
+      getClient: () =>
+        ({
+          whoami: async () => larkIdentity({ openId: "ou_me" }),
+          listChatMessages: async () => {
+            listCalls += 1;
+            return [];
+          },
+          listThreadMessages: async () => {
+            listCalls += 1;
+            return [];
+          },
+        }) as unknown as LarkClient,
+      wake: async (agentId, text) => {
+        wakes.push({ agentId, text });
+      },
+      log: () => undefined,
+      now: () => NOW,
+    });
+
+    // Polling skips botBacked followups -> 0 list API calls!
+    await pollEngine.pollOnce({ force: true });
+    assert.equal(listCalls, 0);
+    assert.equal(wakes.length, 0);
+
+    // BotEventEngine delivers the reply in real time -> wakes agent & updates followup!
+    const botEngine = new BotEventEngine({
+      store,
+      getSettings: async () => settings(),
+      wake: async (agentId, text) => {
+        wakes.push({ agentId, text });
+      },
+      log: () => undefined,
+      now: () => NOW,
+    });
+
+    const delivered = await botEngine.handleEventLine(
+      JSON.stringify({
+        message_id: "om_reply_live",
+        chat_id: "oc_bot_group",
+        chat_type: "group",
+        sender_id: "ou_colleague",
+        sender_type: "user",
+        content: "已确认方案",
+      }),
+    );
+    assert.equal(delivered, true);
+    assert.equal(wakes.length, 1);
+    assert.equal(wakes[0]?.agentId, "agent_bot_f");
+    assert.match(wakes[0]?.text ?? "", /已确认方案/);
+    assert.equal(store.snapshot().followups[0]?.replyCount, 1);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("service.watch reuses 24h chatCache and marks botBacked when app bot is in group", async () => {
+  const { dir, cleanup } = await tempDir();
+  let chatInfoCalls = 0;
+  let botCheckCalls = 0;
+
+  try {
+    const service = new FeishuFollowupService({
+      stateFile: join(dir, "state.json"),
+      getSettings: async () => settings(),
+      getPaseo: () => null,
+      createClient: () =>
+        ({
+          listChatMessages: async () => [],
+          listThreadMessages: async () => [],
+          getChatInfo: async () => {
+            chatInfoCalls += 1;
+            return { chatMode: "group", name: "测试群", groupMessageType: "chat" };
+          },
+          checkBotInChat: async () => {
+            botCheckCalls += 1;
+            return { inChat: true, chatName: "测试群", reason: "" };
+          },
+        }) as unknown as LarkClient,
+      log: () => undefined,
+      now: () => NOW,
+    });
+    await service.load();
+
+    const first = await service.watch({ chatId: "oc_test", targetAgentId: "agent_1" });
+    assert.equal(first.followup.botBacked, true);
+    assert.equal(chatInfoCalls, 1);
+    assert.equal(botCheckCalls, 1);
+
+    // Second watch on the same chat hits 24h cache -> 0 extra getChatInfo & 0 extra checkBotInChat!
+    const second = await service.watch({ chatId: "oc_test", targetAgentId: "agent_2" });
+    assert.equal(second.followup.botBacked, true);
+    assert.equal(chatInfoCalls, 1);
+    assert.equal(botCheckCalls, 1);
+    service.stop();
+  } finally {
+    await cleanup();
+  }
+});
+
+test("FEISHU_SYSTEM_PROMPT includes quota-saving discipline for agent lark-cli calls", () => {
+  assert.match(FEISHU_SYSTEM_PROMPT, /--no-reactions/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /--page-size/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /Webhook/);
+});
+

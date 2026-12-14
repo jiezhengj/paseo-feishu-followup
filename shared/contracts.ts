@@ -23,6 +23,7 @@ export const followupSchema = z.object({
   status: followupStatusSchema,
   timeoutNotifiedAt: z.number().nullable(),
   closedAt: z.number().nullable(),
+  botBacked: z.boolean().default(false),
 });
 
 export const inboxItemSchema = z.object({
