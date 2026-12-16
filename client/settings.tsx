@@ -520,7 +520,8 @@ function Form({
                   {apiMetrics.todayTotal} 次
                 </Text>
               </SettingsRow>
-              {apiMetrics.lastQuotaErrorAt ? (
+              {apiMetrics.lastQuotaErrorAt !== null &&
+              Date.now() - apiMetrics.lastQuotaErrorAt < 30 * 60 * 1000 ? (
                 <>
                   <Hairline theme={theme} />
                   <SettingsRow

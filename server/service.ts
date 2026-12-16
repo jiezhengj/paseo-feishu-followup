@@ -369,6 +369,7 @@ export class FeishuFollowupService {
           method: event.method,
           count: event.count,
           quotaExceeded: event.quotaExceeded,
+          succeeded: event.succeeded,
           now: this.now(),
         });
       })

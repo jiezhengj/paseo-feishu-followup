@@ -123,6 +123,8 @@ export interface ApiCallEvent {
   method: ApiCallMethod;
   count: number;
   quotaExceeded?: boolean;
+  /** True when the call completed without throwing; any success clears a quota error. */
+  succeeded?: boolean;
 }
 
 export interface LarkClientConfig {
@@ -368,9 +370,14 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
   const profile = (config.profile ?? "").trim();
   const timeoutMs = config.timeoutMs ?? DEFAULT_LARK_TIMEOUT_MS;
   const runner = config.runner ?? createExecFileRunner();
-  const reportApi = (method: ApiCallMethod, count = 1, quotaExceeded = false) => {
+  const reportApi = (
+    method: ApiCallMethod,
+    count = 1,
+    quotaExceeded = false,
+    succeeded = false,
+  ) => {
     try {
-      config.onApiCall?.({ method, count, quotaExceeded });
+      config.onApiCall?.({ method, count, quotaExceeded, succeeded });
     } catch {
       // metrics must never break API calls
     }
@@ -398,10 +405,10 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
     try {
       const { stdout } = await runner(cliPath, args, { timeoutMs });
       const data = unwrapEnvelope(extractJson(stdout));
-      if (metricMethod) reportApi(metricMethod, 1, false);
+      if (metricMethod) reportApi(metricMethod, 1, false, true);
       return data;
     } catch (error) {
-      if (metricMethod) reportApi(metricMethod, 1, isQuotaExceededError(error));
+      if (metricMethod) reportApi(metricMethod, 1, isQuotaExceededError(error), false);
       throw error;
     }
   };

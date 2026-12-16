@@ -10,9 +10,12 @@ export function localDateKey(epochMs: number): string {
   return `${year}-${month}-${day}`;
 }
 
+const QUOTA_ERROR_STALE_MS = 30 * 60 * 1000;
+
 /**
  * Rolls the metrics bucket over when a new day starts, preserving up to 14
- * previous days for monthly projection.
+ * previous days for monthly projection. A quota error older than 30 minutes is
+ * dropped here as well, so a stale flag can never outlive the day it happened.
  */
 export function rollApiMetricsDay(current: ApiMetricsState, now: number): ApiMetricsState {
   const today = localDateKey(now);
@@ -24,7 +27,9 @@ export function rollApiMetricsDay(current: ApiMetricsState, now: number): ApiMet
     else recentDays.push({ date: current.date, total: current.todayTotal });
   }
   const fresh = createEmptyApiMetrics(today);
-  fresh.lastQuotaErrorAt = current.lastQuotaErrorAt;
+  const quotaAt = current.lastQuotaErrorAt;
+  fresh.lastQuotaErrorAt =
+    quotaAt !== null && now - quotaAt >= QUOTA_ERROR_STALE_MS ? null : quotaAt;
   fresh.recentDays = recentDays.slice(-14);
   return fresh;
 }
@@ -36,11 +41,18 @@ export function recordApiMetrics(
     method: ApiCallMethod;
     count: number;
     quotaExceeded?: boolean;
+    /** True only for a call that actually returned a result. */
+    succeeded?: boolean;
     now: number;
   },
 ): ApiMetricsState {
   const rolled = rollApiMetricsDay(current, input.now);
   const count = Math.max(0, Math.round(input.count));
+  // Any successful call proves the quota recovered, so the warning clears at
+  // once instead of lingering for the rest of the month.
+  let lastQuotaErrorAt = rolled.lastQuotaErrorAt;
+  if (input.quotaExceeded === true) lastQuotaErrorAt = input.now;
+  else if (input.succeeded === true) lastQuotaErrorAt = null;
   return {
     ...rolled,
     todayTotal: rolled.todayTotal + count,
@@ -52,7 +64,7 @@ export function recordApiMetrics(
       ...rolled.byMethod,
       [input.method]: (rolled.byMethod[input.method] ?? 0) + count,
     },
-    lastQuotaErrorAt: input.quotaExceeded ? input.now : rolled.lastQuotaErrorAt,
+    lastQuotaErrorAt,
   };
 }
 

@@ -77,7 +77,9 @@ test("searchMessageIds calls raw POST /open-apis/im/v1/messages/search and skips
   assert.equal(dataArg.filter.chat_type, "group");
   assert.equal(dataArg.filter.is_at_me, true);
   assert.deepEqual(dataArg.filter.exclude_from_types, ["bot"]);
-  assert.deepEqual(events, [{ method: "search", count: 1, quotaExceeded: false }]);
+  assert.deepEqual(events, [
+    { method: "search", count: 1, quotaExceeded: false, succeeded: true },
+  ]);
 });
 
 test("checkBotInChat uses --as bot and reports membership cleanly", async () => {
@@ -127,7 +129,9 @@ test("quota error 99991403 is classified as LarkCliError('quota') and reported t
     () => client.searchMessageIds!({ chatType: "p2p" }),
     (err: unknown) => err instanceof LarkCliError && err.code === "quota" && isQuotaExceededError(err),
   );
-  assert.deepEqual(events, [{ method: "search", count: 1, quotaExceeded: true }]);
+  assert.deepEqual(events, [
+    { method: "search", count: 1, quotaExceeded: true, succeeded: false },
+  ]);
 });
 
 test("InboxEngine two-phase fetch skips mget when all searched IDs are already known and caches chat names", async () => {
@@ -333,6 +337,90 @@ test("api-metrics records counts, rolls over days, and estimates monthly volume"
 
   const day2Metrics = recordApiMetrics(rolled, { source: "inbox", method: "search", count: 80, now: day2 });
   assert.equal(estimateMonthlyCalls(day2Metrics, day2), 3000);
+});
+
+test("api-metrics clears lastQuotaErrorAt once a call succeeds again", () => {
+  const start = Date.UTC(2026, 11, 14, 10, 0, 0);
+  let metrics = createEmptyApiMetrics();
+  metrics = recordApiMetrics(metrics, {
+    source: "inbox",
+    method: "search",
+    count: 1,
+    quotaExceeded: true,
+    succeeded: false,
+    now: start,
+  });
+  assert.equal(metrics.lastQuotaErrorAt, start);
+
+  const recoveredAt = start + 5 * MIN;
+  metrics = recordApiMetrics(metrics, {
+    source: "inbox",
+    method: "search",
+    count: 1,
+    quotaExceeded: false,
+    succeeded: true,
+    now: recoveredAt,
+  });
+  assert.equal(metrics.lastQuotaErrorAt, null);
+});
+
+test("api-metrics keeps the previous quota error on ordinary non-quota failures", () => {
+  const start = Date.UTC(2026, 11, 14, 10, 0, 0);
+  let metrics = createEmptyApiMetrics();
+  metrics = recordApiMetrics(metrics, {
+    source: "followup",
+    method: "listThread",
+    count: 1,
+    quotaExceeded: true,
+    succeeded: false,
+    now: start,
+  });
+
+  const failureAt = start + 2 * MIN;
+  metrics = recordApiMetrics(metrics, {
+    source: "followup",
+    method: "listThread",
+    count: 1,
+    quotaExceeded: false,
+    succeeded: false,
+    now: failureAt,
+  });
+  assert.equal(metrics.lastQuotaErrorAt, start);
+
+  // Reaching the 30-minute mark alone does not clear it; only a success does.
+  metrics = recordApiMetrics(metrics, {
+    source: "followup",
+    method: "listThread",
+    count: 1,
+    quotaExceeded: false,
+    succeeded: false,
+    now: start + 31 * MIN,
+  });
+  assert.equal(metrics.lastQuotaErrorAt, start);
+});
+
+test("rollApiMetricsDay drops a quota error older than 30 minutes", () => {
+  // Local-time constructors so the date keys really cross local midnight.
+  const day1 = new Date(2026, 11, 13, 23, 50, 0).getTime();
+  const day2 = new Date(2026, 11, 14, 0, 5, 0).getTime(); // 15 min later: still fresh
+  const day2Late = new Date(2026, 11, 14, 0, 30, 0).getTime(); // 40 min later: stale
+
+  const withError = recordApiMetrics(createEmptyApiMetrics(), {
+    source: "inbox",
+    method: "search",
+    count: 1,
+    quotaExceeded: true,
+    succeeded: false,
+    now: day1,
+  });
+  assert.equal(withError.lastQuotaErrorAt, day1);
+
+  const freshRoll = rollApiMetricsDay(withError, day2);
+  assert.equal(freshRoll.lastQuotaErrorAt, day1);
+
+  const staleRoll = rollApiMetricsDay(withError, day2Late);
+  assert.equal(staleRoll.lastQuotaErrorAt, null);
+  assert.equal(staleRoll.recentDays[0]?.total, 1);
 });
 
 test("bot-backed group followups are skipped by FollowupEngine polling and woken by BotEventEngine", async () => {
