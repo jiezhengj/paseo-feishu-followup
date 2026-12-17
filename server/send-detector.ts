@@ -46,9 +46,55 @@ const SEND_COMMANDS: Record<string, "send" | "reply"> = {
   "+messages-reply": "reply",
 };
 
+interface PendingHeredoc {
+  delimiter: string;
+  /** `<<-EOF`: a leading-tab-indented delimiter line still ends the body. */
+  stripTabs: boolean;
+}
+
+/** Reads a `<<EOF` / `<<'EOF'` / `<<"EOF"` / `<<-EOF` opener starting after `<<`. */
+function parseHeredocHeader(
+  command: string,
+  start: number,
+): { heredoc: PendingHeredoc; end: number } | null {
+  let cursor = start;
+  let stripTabs = false;
+  if (command[cursor] === "-") {
+    stripTabs = true;
+    cursor += 1;
+  }
+  while (command[cursor] === " " || command[cursor] === "\t") cursor += 1;
+  if (cursor >= command.length) return null;
+  const first = command[cursor] ?? "";
+  if (first === "'" || first === '"') {
+    const quote = first;
+    cursor += 1;
+    const begin = cursor;
+    while (cursor < command.length && command[cursor] !== quote) cursor += 1;
+    if (cursor >= command.length) return null;
+    const delimiter = command.slice(begin, cursor);
+    if (!delimiter) return null;
+    return { heredoc: { delimiter, stripTabs }, end: cursor + 1 };
+  }
+  if (first === "<" || first === "&" || /\s/.test(first)) return null;
+  const begin = cursor;
+  while (cursor < command.length && !/[\s;|&<>()]/.test(command[cursor] ?? "")) cursor += 1;
+  const delimiter = command.slice(begin, cursor).replace(/^\\/, "");
+  if (!delimiter) return null;
+  return { heredoc: { delimiter, stripTabs }, end: cursor };
+}
+
 /**
  * Splits a shell command line into command segments. Quotes keep their spaces,
  * and `;`, `&&`, `||`, `|` and newlines start a new segment.
+ *
+ * A backslash immediately followed by `\n` / `\r\n` is a line continuation: it
+ * ends the current token, never gets embedded into it, and keeps the next line
+ * in the same segment.
+ *
+ * Heredoc bodies (`<<EOF`, `<<'EOF'`, `<<"EOF"`, `<<-EOF`) are skipped line by
+ * line after the header line, so quotes or separators inside the body can never
+ * break the parsing of later `lark-cli` commands.
  */
 export function splitCommand(command: string): string[][] {
   const segments: string[][] = [];
@@ -56,6 +102,7 @@ export function splitCommand(command: string): string[][] {
   let token = "";
   let hasToken = false;
   let quote: '"' | "'" | null = null;
+  let pendingHeredocs: PendingHeredoc[] = [];
 
   const endToken = () => {
     if (!hasToken) return;
@@ -71,8 +118,39 @@ export function splitCommand(command: string): string[][] {
     }
   };
 
+  /** Skips every pending heredoc body starting at `start`; returns the next index after them. */
+  const skipHeredocBodies = (start: number): number => {
+    let cursor = start;
+    for (const doc of pendingHeredocs) {
+      while (cursor < command.length) {
+        const lineEnd = command.indexOf("\n", cursor);
+        const raw = lineEnd < 0 ? command.slice(cursor) : command.slice(cursor, lineEnd);
+        const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+        const candidate = doc.stripTabs ? line.replace(/^\t+/, "") : line;
+        cursor = lineEnd < 0 ? command.length : lineEnd + 1;
+        if (candidate === doc.delimiter) break;
+      }
+    }
+    pendingHeredocs = [];
+    return cursor;
+  };
+
   for (let index = 0; index < command.length; index += 1) {
     const char = command[index] ?? "";
+
+    // Line continuation: `\` right before newline (LF or CRLF).
+    const continuationSkip =
+      command[index + 1] === "\n"
+        ? 1
+        : command[index + 1] === "\r" && command[index + 2] === "\n"
+          ? 2
+          : 0;
+    if (quote !== "'" && char === "\\" && continuationSkip > 0) {
+      endToken();
+      index += continuationSkip;
+      continue;
+    }
+
     if (quote !== null) {
       if (char === quote) {
         quote = null;
@@ -91,6 +169,14 @@ export function splitCommand(command: string): string[][] {
       hasToken = true;
       continue;
     }
+    if (char === "<" && command[index + 1] === "<" && command[index + 2] !== "<") {
+      const parsed = parseHeredocHeader(command, index + 2);
+      if (parsed) {
+        pendingHeredocs.push(parsed.heredoc);
+        index = parsed.end - 1;
+        continue;
+      }
+    }
     if (char === "\\" && index + 1 < command.length) {
       index += 1;
       token += command[index] ?? "";
@@ -99,6 +185,9 @@ export function splitCommand(command: string): string[][] {
     }
     if (char === "\n" || char === ";" || char === "|" || char === "&") {
       endSegment();
+      if (char === "\n" && pendingHeredocs.length > 0) {
+        index = skipHeredocBodies(index + 1) - 1;
+      }
       continue;
     }
     if (/\s/.test(char)) {

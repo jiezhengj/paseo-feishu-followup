@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
-import { FEISHU_SYSTEM_PROMPT } from "../server/agent-tools.ts";
+import {
+  FEISHU_SYSTEM_PROMPT,
+  upsertFeishuSystemPrompt,
+} from "../server/agent-tools.ts";
 import { estimateMonthlyCalls, recordApiMetrics, rollApiMetricsDay } from "../server/api-metrics.ts";
 import { BotEventEngine, parseBotMessageEvent } from "../server/bot-event-engine.ts";
 import { FollowupEngine, resolveFollowupIntervalMs } from "../server/followup-engine.ts";
@@ -785,4 +788,39 @@ test("a matching binding never produces a duplicate inbox card", async () => {
   } finally {
     await h.cleanup();
   }
+});
+
+test("upsertFeishuSystemPrompt replaces a stale prompt in place and keeps other prompts", () => {
+  const oldPrompt = "旧版提示词：用 watch_feishu_followup 建立跟进，lark-cli 发送消息后自动补建。";
+  const merged = upsertFeishuSystemPrompt(["其他说明", oldPrompt, "结尾说明"]);
+
+  assert.deepEqual(merged, ["其他说明", FEISHU_SYSTEM_PROMPT, "结尾说明"]);
+});
+
+test("upsertFeishuSystemPrompt collapses duplicate and historical copies into one", () => {
+  const older = "更旧：watch_feishu_followup + lark-cli";
+  const stale = "旧版：watch_feishu_followup + lark-cli 自动跟进";
+  const merged = upsertFeishuSystemPrompt([older, "其他", stale, FEISHU_SYSTEM_PROMPT, stale]);
+
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0], FEISHU_SYSTEM_PROMPT);
+  assert.equal(merged[1], "其他");
+  assert.equal(merged.filter((prompt) => prompt === FEISHU_SYSTEM_PROMPT).length, 1);
+});
+
+test("upsertFeishuSystemPrompt appends the latest prompt when none exists yet", () => {
+  const merged = upsertFeishuSystemPrompt(["其他说明"]);
+
+  assert.deepEqual(merged, ["其他说明", FEISHU_SYSTEM_PROMPT]);
+  assert.deepEqual(upsertFeishuSystemPrompt([]), [FEISHU_SYSTEM_PROMPT]);
+});
+
+test("FEISHU_SYSTEM_PROMPT tells agents to call watch_feishu_followup proactively in normal groups", () => {
+  assert.match(FEISHU_SYSTEM_PROMPT, /普通群（非话题群）默认跳过/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /群内发消息也跟进整个群/);
+  const normalGroupLine = FEISHU_SYSTEM_PROMPT.split("\n").find((line) =>
+    line.includes("普通群"),
+  );
+  assert.ok(normalGroupLine);
+  assert.match(normalGroupLine, /watch_feishu_followup/);
 });

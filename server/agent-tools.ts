@@ -23,6 +23,7 @@ const SOURCE_LABEL: Record<TargetResolution["source"], string> = {
 
 export const FEISHU_SYSTEM_PROMPT = [
   "如果用户要你留意某个飞书群或私聊里的回复，用 watch_feishu_followup 建立跟进，而不是反复手动查询。",
+  "自动跟进默认只覆盖私聊与话题群；普通群（非话题群）默认跳过（除非用户在设置页开启了「群内发消息也跟进整个群」）。因此在普通群发消息后，如需等待对方回复，务必主动调用 watch_feishu_followup（幂等，不会重复建），不要依赖本轮结束的自动补建。",
   "你用官方 lark-cli 在飞书发出消息后，插件会在本轮结束时（可能在你发出消息几分钟之后）补建自动跟进，因此本轮中途用 list_feishu_followups 查不到属于正常，不要因此断定插件坏了。",
   "如果希望消息发出后立刻就能被对方回复唤醒（长任务轮次里常见），发完消息后直接调用 watch_feishu_followup：chatId 用消息落地的会话，threadId 用话题句柄。它是幂等的，已有活跃跟进时只会返回「已有活跃跟进」，不会重复创建；也不要为同一个目标反复创建多条。",
   "自动跟进只在本轮结束时补建；同一会话若已有别的会话的活跃跟进，会转给最新发消息的会话，所以不必自己抢。",
@@ -30,6 +31,39 @@ export const FEISHU_SYSTEM_PROMPT = [
   "用户问起飞书跟进或收件箱时，用 list_feishu_followups 和 list_feishu_inbox 读取，不要猜测内容。",
   "飞书 API 额度纪律：调用 lark-cli 读取消息（+chat-messages-list / +threads-messages-list / +messages-search）时务必带上 --no-reactions 并合理限制 --page-size（如 10～20），禁止在对话内循环轮询飞书；单向向群推送通知、日报或告警时，优先使用群自定义机器人 Webhook（不计入企业月度 API 额度）。",
 ].join("\n");
+
+/**
+ * Identifies any historical or current copy of this plugin's Feishu prompt.
+ * Every revision has always mentioned both the follow-up tool and lark-cli.
+ */
+function isFeishuSystemPromptEntry(entry: string): boolean {
+  return entry.includes("watch_feishu_followup") && entry.includes("lark-cli");
+}
+
+/**
+ * Keeps exactly one copy of the latest Feishu system prompt: stale revisions and
+ * duplicates are folded into a single entry at the first historical position,
+ * or appended at the end when no earlier copy exists.
+ */
+export function upsertFeishuSystemPrompt(
+  prompts: readonly string[],
+  latest: string = FEISHU_SYSTEM_PROMPT,
+): string[] {
+  const result: string[] = [];
+  let inserted = false;
+  for (const prompt of prompts) {
+    if (prompt === latest || isFeishuSystemPromptEntry(prompt)) {
+      if (!inserted) {
+        result.push(latest);
+        inserted = true;
+      }
+      continue;
+    }
+    result.push(prompt);
+  }
+  if (!inserted) result.push(latest);
+  return result;
+}
 
 function followupLine(followup: FeishuFollowup): string {
   const where = followup.chatName || followup.chatId;

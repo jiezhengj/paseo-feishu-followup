@@ -20,7 +20,7 @@ import {
 } from "./shared/contracts.ts";
 import { feishuSettings } from "./shared/settings.ts";
 import type { FeishuSettingsValues } from "./shared/settings.ts";
-import { FEISHU_SYSTEM_PROMPT, buildFollowupTools } from "./server/agent-tools.ts";
+import { buildFollowupTools, upsertFeishuSystemPrompt } from "./server/agent-tools.ts";
 import type { PaseoApiLike } from "./server/agent-waker.ts";
 import { createLarkClient } from "./server/lark-client.ts";
 import type { LarkClient } from "./server/lark-client.ts";
@@ -342,11 +342,13 @@ export default function contribute(server: PluginServerContext) {
     }).filter((tool) => !existing.has(tool.name));
 
     const prompts = request.appendSystemPrompt ?? [];
-    const nextPrompts = prompts.includes(FEISHU_SYSTEM_PROMPT)
-      ? prompts
-      : [...prompts, FEISHU_SYSTEM_PROMPT];
+    const mergedPrompts = upsertFeishuSystemPrompt(prompts);
+    const promptsChanged =
+      mergedPrompts.length !== prompts.length ||
+      mergedPrompts.some((prompt, index) => prompt !== prompts[index]);
+    const nextPrompts = promptsChanged ? mergedPrompts : prompts;
 
-    if (tools.length === 0 && nextPrompts === prompts) return request;
+    if (tools.length === 0 && !promptsChanged) return request;
 
     return {
       ...request,

@@ -149,3 +149,59 @@ test("keeps the id the CLI actually returns next to a body quoting another", () 
   assert.equal(sends.length, 1);
   assert.deepEqual(sends[0]?.sentMessageIds, [SECOND]);
 });
+
+test("skips heredoc bodies with odd quotes before parsing later continued lark-cli sends", () => {
+  const command = [
+    "cat <<'EOF' > /tmp/msg.txt",
+    "don't \"quote\" me; lark-cli im +messages-send --chat-id oc_fake --text fake",
+    "EOF",
+    "lark-cli --profile sheng-yi --as user im +messages-send \\",
+    "  --chat-id oc_real \\",
+    '  --text "hello world"',
+    "lark-cli --profile sheng-yi --as user im +messages-reply \\",
+    "  --message-id om_parent \\",
+    "  --text \"got it\"",
+  ].join("\n");
+
+  const sends = detectOutboundSends(
+    command,
+    `{"message_id":"${SENT}"}\n{"message_id":"${SENT2}"}`,
+  );
+
+  assert.equal(sends.length, 2);
+  assert.equal(sends[0]?.kind, "send");
+  assert.equal(sends[0]?.chatId, "oc_real");
+  assert.equal(sends[0]?.asIdentity, "user");
+  assert.equal(sends[1]?.kind, "reply");
+  assert.equal(sends[1]?.messageId, "om_parent");
+  assert.equal(sends[1]?.asIdentity, "user");
+  assert.deepEqual(sends[0]?.sentMessageIds, [SENT]);
+  assert.deepEqual(sends[1]?.sentMessageIds, [SENT2]);
+});
+
+test("skips <<-EOF bodies with tab-indented delimiters and double-quoted delimiters", () => {
+  const command = [
+    'cat <<-"\tEND" > /tmp/msg.txt',
+    "\tdon't break; lark-cli im +messages-send --chat-id oc_fake",
+    "\tEND",
+    'lark-cli im +messages-send --chat-id oc_after --text "ok"',
+  ].join("\n").replace('"\tEND"', '"END"');
+
+  const sends = detectOutboundSends(command, SENT);
+
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0]?.chatId, "oc_after");
+});
+
+test("treats a backslash-newline glued to an argument as a token boundary", () => {
+  const command = [
+    "lark-cli --profile sheng-yi --as user im +messages-send --chat-id oc_glued\\",
+    '--text "写真"',
+  ].join("\n");
+
+  const sends = detectOutboundSends(command, SENT);
+
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0]?.chatId, "oc_glued");
+  assert.equal(sends[0]?.asIdentity, "user");
+});
