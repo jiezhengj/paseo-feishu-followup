@@ -24,6 +24,9 @@ export type LarkRunner = (
 
 export const DEFAULT_LARK_TIMEOUT_MS = 25_000;
 
+/** How long the bot joined-chat list is reused before listing chats again. */
+export const BOT_CHAT_LIST_TTL_MS = 5 * 60 * 1000;
+
 export type LarkCliErrorCode = "spawn" | "exec" | "timeout" | "quota";
 
 /** True when Feishu rejected the call because the tenant's monthly API quota is exhausted. */
@@ -218,10 +221,17 @@ export interface LarkClient {
    */
   searchMessageIds?(input: SearchMessagesInput): Promise<string[]>;
   /**
-   * Verifies that the app bot is a member of `chatId` (required for zero-quota
-   * `im.message.receive_v1` event delivery).
+   * Verifies that the app bot is a member of `chatId` by listing the chats the
+   * bot has joined (`im +chat-list --as bot`), required for zero-quota
+   * `im.message.receive_v1` event delivery. `im chats get --as bot` returns a
+   * redacted shell with ok: true even for chats the bot is not in, so it cannot
+   * be trusted for membership. The joined-chat list is cached for 5 minutes;
+   * pass `forceRefresh: true` to bypass that cache.
    */
-  checkBotInChat?(chatId: string): Promise<BotChatCheckResult>;
+  checkBotInChat?(
+    chatId: string,
+    options?: { forceRefresh?: boolean },
+  ): Promise<BotChatCheckResult>;
   /** Returns null when the read-status endpoint is unavailable; callers must not depend on it. */
   getMessagesReadStatus(messageIds: readonly string[]): Promise<Map<string, boolean> | null>;
 }
@@ -450,17 +460,53 @@ export function createLarkClient(config: LarkClientConfig): LarkClient {
     };
   };
 
-  const checkBotInChat = async (chatId: string): Promise<BotChatCheckResult> => {
+  let botChatListCache: { at: number; chats: Map<string, string> } | null = null;
+
+  const parseBotChatList = (data: unknown): Map<string, string> => {
+    const record = isRecord(data) ? data : {};
+    const list = Array.isArray(record.chats)
+      ? record.chats
+      : Array.isArray(record.items)
+        ? record.items
+        : [];
+    const chats = new Map<string, string>();
+    for (const item of list) {
+      if (!isRecord(item)) continue;
+      const chatId = readString(item, "chat_id", "chatId");
+      if (!chatId) continue;
+      chats.set(chatId, readString(item, "name", "chat_name"));
+    }
+    return chats;
+  };
+
+  const checkBotInChat = async (
+    chatId: string,
+    options: { forceRefresh?: boolean } = {},
+  ): Promise<BotChatCheckResult> => {
     const id = chatId.trim();
     if (!id) return { inChat: false, chatName: "", reason: "缺少群 chat_id" };
+    const now = Date.now();
+    if (
+      !options.forceRefresh &&
+      botChatListCache !== null &&
+      now - botChatListCache.at < BOT_CHAT_LIST_TTL_MS
+    ) {
+      const name = botChatListCache.chats.get(id);
+      return name !== undefined
+        ? { inChat: true, chatName: name, reason: "" }
+        : { inChat: false, chatName: "", reason: "机器人不在该群" };
+    }
     try {
-      const data = await run([...botArgs(), "im", "chats", "get", "--chat-id", id, "--json"], "botCheck");
-      const record = isRecord(data) ? data : {};
-      return {
-        inChat: true,
-        chatName: readString(record, "name", "chat_name"),
-        reason: "",
-      };
+      const data = await run(
+        [...botArgs(), "im", "+chat-list", "--page-all", "--json"],
+        "botCheck",
+      );
+      const chats = parseBotChatList(data);
+      botChatListCache = { at: now, chats };
+      const name = chats.get(id);
+      return name !== undefined
+        ? { inChat: true, chatName: name, reason: "" }
+        : { inChat: false, chatName: "", reason: "机器人不在该群" };
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       return {

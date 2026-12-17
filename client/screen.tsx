@@ -925,6 +925,19 @@ export function FeishuFollowupScreen({ theme, layout, host, navigation }: Plugin
         {item.replyCount > 0 ? (
           <Badge theme={theme} text={`${item.replyCount} 条回复`} tone="success" />
         ) : null}
+        {!archived && item.status === "active" ? (
+          <Badge
+            theme={theme}
+            text={
+              item.botBacked
+                ? state.botEvents.status === "ready"
+                  ? "⚡ 实时事件推送"
+                  : "🔄 事件流离线·轮询兜底"
+                : "🔄 轮询中"
+            }
+            tone={item.botBacked && state.botEvents.status === "ready" ? "success" : "muted"}
+          />
+        ) : null}
       </View>
 
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }} numberOfLines={2}>

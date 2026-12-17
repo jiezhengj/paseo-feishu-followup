@@ -9,8 +9,9 @@ const CHAT_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const QUOTA_BACKOFF_MS = 30 * 60 * 1000;
 
 /**
- * Adaptive inbox polling delay: stays at the configured base interval while
- * mail is arriving, then backs off during quiet stretches to save Feishu quota.
+ * Adaptive inbox polling delay: stays at the configured base interval for the
+ * first 2 hours of idleness, then doubles the interval but caps it at 3
+ * minutes so inbox updates stay timely. The quota circuit breaker still wins.
  */
 export function resolveInboxPollDelayMs(input: {
   baseSeconds: number;
@@ -24,10 +25,7 @@ export function resolveInboxPollDelayMs(input: {
   const base = Math.max(30, input.baseSeconds);
   const idleMinutes = Math.max(0, input.idleMs) / 60_000;
   if (idleMinutes >= 120) {
-    return Math.min(Math.max(base * 3, base), 900) * 1000;
-  }
-  if (idleMinutes >= 30) {
-    return Math.min(Math.max(base * 2, base), 600) * 1000;
+    return Math.min(Math.max(base * 2, base), 180) * 1000;
   }
   return base * 1000;
 }

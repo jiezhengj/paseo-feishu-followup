@@ -322,6 +322,7 @@ export class FeishuFollowupService {
       wake: (agentId, text) => this.waker.wake(agentId, text),
       log: deps.log,
       now: this.now,
+      isBotEventsReady: () => this.botEvents.snapshot().status === "ready",
     });
 
     this.inbox = new InboxEngine({
@@ -404,6 +405,11 @@ export class FeishuFollowupService {
     this.followups.start();
     this.inbox.start();
     this.botEvents.start();
+    void this.reconcileBotBackedFollowups()
+      .catch((error) => this.log("校验机器人是否在群失败", error))
+      .finally(() => {
+        void this.followups.sync().catch(() => undefined);
+      });
   }
 
   stop(): void {
@@ -415,6 +421,9 @@ export class FeishuFollowupService {
   /** Re-evaluates schedules and bot event listener after settings or binding edits. */
   async resync(): Promise<void> {
     await this.store.load();
+    await this.reconcileBotBackedFollowups().catch((error) =>
+      this.log("校验机器人是否在群失败", error),
+    );
     await this.followups.sync();
     await this.inbox.sync();
     await this.botEvents.sync();
@@ -701,7 +710,10 @@ export class FeishuFollowupService {
     ) {
       return { inChat: cached.botInChat, chatName: cached.name, reason: "" };
     }
-    const result = await client.checkBotInChat(chatId);
+    const result =
+      typeof client.checkBotInChat === "function"
+        ? await client.checkBotInChat(chatId, { forceRefresh })
+        : { inChat: false, chatName: "", reason: "" };
     await this.store.update((draft) => {
       const prev = draft.chatCache[chatId];
       draft.chatCache[chatId] = {
@@ -714,6 +726,63 @@ export class FeishuFollowupService {
       };
     });
     return result;
+  }
+
+  /**
+   * Re-verifies active bot-backed follow-ups against the chats the bot has
+   * actually joined. A stale `botBacked: true` (for example from the old
+   * `im chats get --as bot` check that returned ok for chats the bot was never
+   * in) is corrected to `false` and its cached membership cleared, so the
+   * polling engine takes over right away.
+   */
+  private async reconcileBotBackedFollowups(): Promise<void> {
+    await this.store.load();
+    const candidates = this.store
+      .snapshot()
+      .followups.filter((item) => item.status === "active" && item.botBacked === true);
+    if (candidates.length === 0) return;
+    const settings = await this.settings();
+    const client = this.clientFor(settings, "followup");
+    if (typeof client.checkBotInChat !== "function") return;
+    const now = this.now();
+    const chatIds = [...new Set(candidates.map((item) => item.chatId))];
+    let corrected = false;
+    for (const chatId of chatIds) {
+      let result: { inChat: boolean; chatName: string; reason: string };
+      try {
+        result = await client.checkBotInChat(chatId);
+      } catch (error) {
+        this.log(`核验机器人是否在群 ${chatId} 失败`, error);
+        continue;
+      }
+      const inChat = result.inChat;
+      await this.store.update((draft) => {
+        if (!inChat) {
+          for (const item of draft.followups) {
+            if (item.status !== "active" || item.chatId !== chatId || item.botBacked !== true) continue;
+            item.botBacked = false;
+            item.updatedAt = now;
+            corrected = true;
+          }
+        }
+        const prev = draft.chatCache[chatId];
+        if (inChat) {
+          draft.chatCache[chatId] = {
+            name: result.chatName || prev?.name || "",
+            chatMode: prev?.chatMode || "group",
+            groupMessageType: prev?.groupMessageType || "",
+            cachedAt: prev?.cachedAt || now,
+            botInChat: true,
+            botCheckedAt: now,
+          };
+        } else if (prev) {
+          const { botInChat: _dropped, botCheckedAt: _droppedAt, ...rest } = prev;
+          draft.chatCache[chatId] = rest;
+        }
+      });
+      if (!inChat) this.log(`机器人不在群 ${chatId}，相关跟进已恢复轮询兜底`);
+    }
+    if (corrected) this.log("已纠正机器人不在群的跟进：botBacked 改为 false，恢复轮询");
   }
 
   async watch(input: WatchFollowupInput): Promise<{ followup: FeishuFollowup; state: PublicState }> {

@@ -595,8 +595,12 @@ function Form({
                   <>
                     <Hairline theme={theme} />
                     <SettingsSwitch
-                      label="群内发消息也跟进整个群"
-                      hint="普通群里发出消息时跟进整个群聊；话题群始终只跟进对应话题"
+                      label="普通群外发后也自动跟进"
+                      hint={
+                        draft.autoFollowGroupChat
+                          ? "当前开启：私聊、话题群、普通群发完消息后，都会自动跟进后续回复并唤醒会话"
+                          : "当前关闭：仅私聊和话题群自动跟进；普通群发完不会自动建跟进，需要时由会话主动调用 watch_feishu_followup"
+                      }
                       value={draft.autoFollowGroupChat}
                       onValueChange={(value) => updateImmediate({ autoFollowGroupChat: value })}
                     />

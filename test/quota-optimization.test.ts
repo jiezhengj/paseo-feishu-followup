@@ -20,7 +20,11 @@ import {
 } from "../server/lark-client.ts";
 import { FeishuFollowupService } from "../server/service.ts";
 import { createEmptyApiMetrics, FeishuStore } from "../server/store.ts";
-import type { FeishuSettingsValues } from "../shared/settings.ts";
+import {
+  DEFAULT_SETTINGS,
+  feishuSettingsSchema,
+  type FeishuSettingsValues,
+} from "../shared/settings.ts";
 import type { GroupBinding, StoredState } from "../shared/types.ts";
 import {
   followup,
@@ -85,32 +89,68 @@ test("searchMessageIds calls raw POST /open-apis/im/v1/messages/search and skips
   ]);
 });
 
-test("checkBotInChat uses --as bot and reports membership cleanly", async () => {
+test("checkBotInChat lists the bot's joined chats with --as bot, caches 5 minutes and honors forceRefresh", async () => {
   const calls: Array<{ args: readonly string[] }> = [];
-  const okClient = createLarkClient({
+  const client = createLarkClient({
     cliPath: "lark-cli",
     profile: "",
     runner: async (_cmd, args) => {
       calls.push({ args });
-      return { stdout: JSON.stringify({ ok: true, data: { name: "核心群" } }), stderr: "" };
+      return {
+        stdout: JSON.stringify({
+          ok: true,
+          identity: "bot",
+          data: {
+            chats: [
+              { chat_id: "oc_team", name: "核心群" },
+              { chat_id: "oc_other", name: "别的群" },
+            ],
+            has_more: false,
+          },
+        }),
+        stderr: "",
+      };
     },
   });
 
-  const ok = await okClient.checkBotInChat!("oc_team");
+  const ok = await client.checkBotInChat!("oc_team");
   assert.deepEqual(ok, { inChat: true, chatName: "核心群", reason: "" });
-  assert.deepEqual(calls[0]?.args, ["--as", "bot", "im", "chats", "get", "--chat-id", "oc_team", "--json"]);
+  assert.deepEqual(calls[0]?.args, ["--as", "bot", "im", "+chat-list", "--page-all", "--json"]);
+
+  // A chat absent from the bot's joined list is truly not a member (unlike `chats get --as bot`, which returns ok:true).
+  const missing = await client.checkBotInChat!("oc_not_joined");
+  assert.equal(missing.inChat, false);
+  assert.match(missing.reason, /不在该群/);
+  assert.equal(calls.length, 1, "second lookup within 5 minutes reuses the cached chat list");
+
+  // forceRefresh bypasses the 5-minute cache.
+  await client.checkBotInChat!("oc_not_joined", { forceRefresh: true });
+  assert.equal(calls.length, 2);
+});
+
+test("checkBotInChat accepts data.items as well and reports call failures", async () => {
+  const itemsClient = createLarkClient({
+    cliPath: "lark-cli",
+    profile: "",
+    runner: async () => ({
+      stdout: JSON.stringify({ ok: true, data: { items: [{ chat_id: "oc_items", name: "条目群" }] } }),
+      stderr: "",
+    }),
+  });
+  const found = await itemsClient.checkBotInChat!("oc_items");
+  assert.deepEqual(found, { inChat: true, chatName: "条目群", reason: "" });
 
   const failClient = createLarkClient({
     cliPath: "lark-cli",
     profile: "",
     runner: async () => ({
-      stdout: JSON.stringify({ ok: false, error: { code: 230002, message: "Bot/User can NOT be out of the chat" } }),
+      stdout: JSON.stringify({ ok: false, error: { code: 99991672, message: "permission denied" } }),
       stderr: "",
     }),
   });
-  const missing = await failClient.checkBotInChat!("oc_other");
-  assert.equal(missing.inChat, false);
-  assert.match(missing.reason, /out of the chat/i);
+  const failed = await failClient.checkBotInChat!("oc_team");
+  assert.equal(failed.inChat, false);
+  assert.match(failed.reason, /permission denied/);
 });
 
 test("quota error 99991403 is classified as LarkCliError('quota') and reported to metrics", async () => {
@@ -209,22 +249,27 @@ test("InboxEngine two-phase fetch skips mget when all searched IDs are already k
   }
 });
 
-test("resolveInboxPollDelayMs applies adaptive backoff and quota circuit breaker", () => {
+test("resolveInboxPollDelayMs keeps base under 2h idle, caps at 3 minutes and keeps quota circuit breaker", () => {
   assert.equal(
-    resolveInboxPollDelayMs({ baseSeconds: 180, idleMs: 5 * MIN, quotaBackoffUntil: 0, now: NOW }),
+    resolveInboxPollDelayMs({ baseSeconds: 60, idleMs: 5 * MIN, quotaBackoffUntil: 0, now: NOW }),
+    60_000,
+  );
+  assert.equal(
+    resolveInboxPollDelayMs({ baseSeconds: 60, idleMs: 119 * MIN, quotaBackoffUntil: 0, now: NOW }),
+    60_000,
+  );
+  assert.equal(
+    resolveInboxPollDelayMs({ baseSeconds: 60, idleMs: 180 * MIN, quotaBackoffUntil: 0, now: NOW }),
+    120_000,
+  );
+  // Doubling is capped at 180 seconds even for a large base interval.
+  assert.equal(
+    resolveInboxPollDelayMs({ baseSeconds: 180, idleMs: 180 * MIN, quotaBackoffUntil: 0, now: NOW }),
     180_000,
   );
   assert.equal(
-    resolveInboxPollDelayMs({ baseSeconds: 180, idleMs: 45 * MIN, quotaBackoffUntil: 0, now: NOW }),
-    360_000,
-  );
-  assert.equal(
-    resolveInboxPollDelayMs({ baseSeconds: 180, idleMs: 180 * MIN, quotaBackoffUntil: 0, now: NOW }),
-    540_000,
-  );
-  assert.equal(
     resolveInboxPollDelayMs({
-      baseSeconds: 180,
+      baseSeconds: 60,
       idleMs: 0,
       quotaBackoffUntil: NOW + 30 * MIN,
       now: NOW,
@@ -233,11 +278,14 @@ test("resolveInboxPollDelayMs applies adaptive backoff and quota circuit breaker
   );
 });
 
-test("resolveFollowupIntervalMs steps down smoothly as a follow-up ages", () => {
+test("resolveFollowupIntervalMs keeps base under 1h, widens to 2 minutes then caps at 3 minutes", () => {
   assert.equal(resolveFollowupIntervalMs({ createdAt: NOW - 5 * MIN, lastReplyAt: null }, 60, NOW), 60_000);
-  assert.equal(resolveFollowupIntervalMs({ createdAt: NOW - 20 * MIN, lastReplyAt: null }, 60, NOW), 180_000);
-  assert.equal(resolveFollowupIntervalMs({ createdAt: NOW - 2 * HOUR, lastReplyAt: null }, 60, NOW), 600_000);
-  assert.equal(resolveFollowupIntervalMs({ createdAt: NOW - 8 * HOUR, lastReplyAt: null }, 60, NOW), 1_200_000);
+  assert.equal(resolveFollowupIntervalMs({ createdAt: NOW - 59 * MIN, lastReplyAt: null }, 60, NOW), 60_000);
+  assert.equal(resolveFollowupIntervalMs({ createdAt: NOW - 60 * MIN, lastReplyAt: null }, 60, NOW), 120_000);
+  assert.equal(resolveFollowupIntervalMs({ createdAt: NOW - 2 * HOUR, lastReplyAt: null }, 60, NOW), 120_000);
+  assert.equal(resolveFollowupIntervalMs({ createdAt: NOW - 8 * HOUR, lastReplyAt: null }, 60, NOW), 180_000);
+  // A larger base interval is never shrunk by the backoff.
+  assert.equal(resolveFollowupIntervalMs({ createdAt: NOW - 8 * HOUR, lastReplyAt: null }, 300, NOW), 300_000);
   // A fresh reply resets the backoff back to the base interval.
   assert.equal(
     resolveFollowupIntervalMs({ createdAt: NOW - 8 * HOUR, lastReplyAt: NOW - 2 * MIN }, 60, NOW),
@@ -469,9 +517,10 @@ test("bot-backed group followups are skipped by FollowupEngine polling and woken
       },
       log: () => undefined,
       now: () => NOW,
+      isBotEventsReady: () => true,
     });
 
-    // Polling skips botBacked followups -> 0 list API calls!
+    // Polling skips botBacked followups while the event stream is ready -> 0 list API calls!
     await pollEngine.pollOnce({ force: true });
     assert.equal(listCalls, 0);
     assert.equal(wakes.length, 0);
@@ -815,12 +864,145 @@ test("upsertFeishuSystemPrompt appends the latest prompt when none exists yet", 
   assert.deepEqual(upsertFeishuSystemPrompt([]), [FEISHU_SYSTEM_PROMPT]);
 });
 
-test("FEISHU_SYSTEM_PROMPT tells agents to call watch_feishu_followup proactively in normal groups", () => {
-  assert.match(FEISHU_SYSTEM_PROMPT, /普通群（非话题群）默认跳过/);
-  assert.match(FEISHU_SYSTEM_PROMPT, /群内发消息也跟进整个群/);
-  const normalGroupLine = FEISHU_SYSTEM_PROMPT.split("\n").find((line) =>
-    line.includes("普通群"),
-  );
-  assert.ok(normalGroupLine);
-  assert.match(normalGroupLine, /watch_feishu_followup/);
+test("FEISHU_SYSTEM_PROMPT tells agents to call watch_feishu_followup right after sending in any chat", () => {
+  assert.match(FEISHU_SYSTEM_PROMPT, /私聊、话题群、普通群皆然/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /立刻顺手调用一次 watch_feishu_followup/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /普通群外发后也自动跟进/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /防漏兜底/);
+});
+
+
+test("FollowupEngine falls back to polling botBacked follow-ups when the event stream is offline", async () => {
+  const { dir, cleanup } = await tempDir();
+  const wakes: Array<{ agentId: string; text: string }> = [];
+  let listCalls = 0;
+
+  try {
+    const store = new FeishuStore(join(dir, "state.json"), () => NOW);
+    await store.load();
+    await store.update((draft) => {
+      draft.meta.myOpenId = "ou_me";
+      draft.followups = [
+        followup({
+          id: "f_bot_offline",
+          chatId: "oc_bot_group",
+          threadId: "",
+          targetAgentId: "agent_bot_f",
+          createdAt: NOW - 5 * MIN,
+          botBacked: true,
+          baselineMessageIds: ["om_base"],
+        }),
+      ];
+    });
+
+    const engine = new FollowupEngine({
+      store,
+      getSettings: async () => settings(),
+      getClient: () =>
+        ({
+          whoami: async () => larkIdentity({ openId: "ou_me" }),
+          listChatMessages: async () => {
+            listCalls += 1;
+            return [
+              message({
+                messageId: "om_offline_reply",
+                chatId: "oc_bot_group",
+                threadId: "",
+                senderId: "ou_colleague",
+                senderName: "同事",
+                content: "事件流断线期间的回复",
+              }),
+            ];
+          },
+          listThreadMessages: async () => [],
+        }) as unknown as LarkClient,
+      wake: async (agentId, text) => {
+        wakes.push({ agentId, text });
+      },
+      log: () => undefined,
+      now: () => NOW,
+      isBotEventsReady: () => false,
+    });
+
+    await engine.pollOnce({ force: true });
+
+    assert.equal(listCalls, 1);
+    assert.equal(wakes.length, 1);
+    assert.equal(wakes[0]?.agentId, "agent_bot_f");
+    assert.match(wakes[0]?.text ?? "", /事件流断线期间的回复/);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("service.resync corrects stale botBacked follow-ups when the bot is not in the chat", async () => {
+  const { dir, cleanup } = await tempDir();
+  let checkCalls = 0;
+
+  try {
+    const stateFile = join(dir, "state.json");
+    const store = new FeishuStore(stateFile, () => NOW);
+    await store.load();
+    await store.update((draft) => {
+      draft.meta.myOpenId = "ou_me";
+      draft.followups = [
+        followup({
+          id: "f_stale",
+          chatId: "oc_no_bot",
+          targetAgentId: "agent_stale",
+          createdAt: NOW - 5 * MIN,
+          botBacked: true,
+          status: "active",
+        }),
+      ];
+      draft.chatCache["oc_no_bot"] = {
+        name: "没拉机器人的群",
+        chatMode: "group",
+        groupMessageType: "chat",
+        cachedAt: NOW - 5 * MIN,
+        botInChat: true,
+        botCheckedAt: NOW - 5 * MIN,
+      };
+    });
+
+    const service = new FeishuFollowupService({
+      stateFile,
+      spawnFn: stubSpawn(),
+      getSettings: async () => settings(),
+      getPaseo: () => null,
+      createClient: () =>
+        ({
+          listChatMessages: async () => [],
+          listThreadMessages: async () => [],
+          getChatInfo: async () => ({ chatMode: "group", name: "没拉机器人的群", groupMessageType: "chat" }),
+          checkBotInChat: async (chatId: string) => {
+            checkCalls += 1;
+            return chatId === "oc_no_bot"
+              ? { inChat: false, chatName: "", reason: "机器人不在该群" }
+              : { inChat: true, chatName: "在的群", reason: "" };
+          },
+        }) as unknown as LarkClient,
+      log: () => undefined,
+      now: () => NOW,
+    });
+    await service.load();
+    await service.resync();
+
+    const reread = new FeishuStore(stateFile, () => NOW);
+    await reread.load();
+    const snapshot = reread.snapshot();
+    const corrected = snapshot.followups.find((item) => item.id === "f_stale");
+    assert.equal(corrected?.botBacked, false);
+    assert.equal(snapshot.chatCache["oc_no_bot"]?.botInChat, undefined);
+    assert.equal(snapshot.chatCache["oc_no_bot"]?.name, "没拉机器人的群");
+    assert.equal(checkCalls, 1);
+    service.stop();
+  } finally {
+    await cleanup();
+  }
+});
+
+test("DEFAULT_SETTINGS enables autoFollowGroupChat by default", () => {
+  assert.equal(DEFAULT_SETTINGS.autoFollowGroupChat, true);
+  assert.equal(feishuSettingsSchema.parse({}).autoFollowGroupChat, true);
 });

@@ -7,9 +7,10 @@ import type { FeishuStore } from "./store.ts";
 const QUOTA_BACKOFF_MS = 30 * 60 * 1000;
 
 /**
- * Stepped backoff per follow-up: stays responsive for the first 15 minutes
- * after sending or receiving a reply, then gradually widens the interval so
- * long-lived follow-ups stop burning API quota.
+ * Gentle backoff per follow-up: stays at the configured base interval for the
+ * first hour after sending or receiving a reply, then widens to at most 2
+ * minutes (1–6 hours idle) and caps at 3 minutes beyond 6 hours, so a
+ * long-lived follow-up stays responsive instead of dropping to 10/20 minutes.
  */
 export function resolveFollowupIntervalMs(
   followup: Pick<FeishuFollowup, "createdAt" | "lastReplyAt">,
@@ -20,9 +21,8 @@ export function resolveFollowupIntervalMs(
   const anchor = followup.lastReplyAt ?? followup.createdAt;
   const idleMs = Number.isFinite(anchor) && anchor > 0 ? Math.max(0, now - anchor) : 0;
   const idleMinutes = idleMs / 60_000;
-  if (idleMinutes >= 360) return Math.max(base, 1200) * 1000;
-  if (idleMinutes >= 60) return Math.max(base, 600) * 1000;
-  if (idleMinutes >= 15) return Math.max(base, 180) * 1000;
+  if (idleMinutes >= 360) return Math.max(base, 180) * 1000;
+  if (idleMinutes >= 60) return Math.max(base, 120) * 1000;
   return base * 1000;
 }
 
@@ -176,6 +176,12 @@ export interface FollowupEngineDeps {
   log: (message: string, error?: unknown) => void;
   now?: () => number;
   maxChatsPerTick?: number;
+  /**
+   * True when the bot event stream is connected and delivering events. Only
+   * then may poll-based scanning skip bot-backed follow-ups; when the stream is
+   * offline or errored, polling automatically takes over as a fallback.
+   */
+  isBotEventsReady?: () => boolean;
 }
 
 /**
@@ -259,8 +265,10 @@ export class FollowupEngine {
     baseSeconds: number,
     now: number,
   ): number {
-    // Only poll-based follow-ups need frequent wakes; bot-backed ones only need periodic timeout checks.
-    const pollable = active.filter((item) => !item.botBacked);
+    // Only poll-based follow-ups need frequent wakes; bot-backed ones are skipped
+    // only while the bot event stream is healthy, and fall back to polling otherwise.
+    const eventsReady = this.deps.isBotEventsReady?.() === true;
+    const pollable = active.filter((item) => !item.botBacked || !eventsReady);
     if (pollable.length === 0) {
       return Math.max(1000, Math.max(baseSeconds, 600) * 1000);
     }
@@ -308,13 +316,15 @@ export class FollowupEngine {
         .followups.filter((item) => item.status === "active");
       if (remaining.length === 0) return;
 
+      const eventsReady = this.deps.isBotEventsReady?.() === true;
       const byChat = new Map<
         string,
         { key: string; chatId: string; threadId: string; items: FeishuFollowup[]; intervalMs: number }
       >();
       for (const followup of remaining) {
-        // Bot-backed group/thread follow-ups are delivered in real time by BotEventEngine (0 API calls).
-        if (followup.botBacked) continue;
+        // Bot-backed group/thread follow-ups are delivered in real time by BotEventEngine (0 API calls)
+        // only while that stream is ready; when it is offline, polling takes over as the fallback.
+        if (followup.botBacked && eventsReady) continue;
         const key = `${followup.chatId}\u0000${followup.threadId}`;
         const itemInterval = resolveFollowupIntervalMs(
           followup,
