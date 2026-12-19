@@ -26,6 +26,7 @@ import { createLarkClient } from "./server/lark-client.ts";
 import type { LarkClient } from "./server/lark-client.ts";
 import { detectOutboundSends } from "./server/send-detector.ts";
 import type { OutboundSend } from "./server/send-detector.ts";
+import { resolveAutoFollowTarget } from "./server/target-routing.ts";
 import { FeishuFollowupService } from "./server/service.ts";
 import { resolveStateFile } from "./server/store.ts";
 import { pageCutTurnStart, selectTurnEntries } from "./server/turn-entries.ts";
@@ -79,6 +80,9 @@ export default function contribute(server: PluginServerContext) {
 
   /** The live Paseo handle, captured from hook and tool contexts. */
   let latestPaseo: PaseoApiLike | null = null;
+
+  /** Session labels captured on open so subagents can route auto-follow to their parent. */
+  const agentLabels = new Map<string, Readonly<Record<string, string>>>();
 
   const readSettings = async () => {
     const state = await settings.read();
@@ -289,12 +293,20 @@ export default function contribute(server: PluginServerContext) {
             );
             continue;
           }
+          const routed = resolveAutoFollowTarget({
+            senderAgentId: payload.agent.id,
+            parentAgentId: payload.agent.parentAgentId,
+            labels: agentLabels.get(payload.agent.id) ?? null,
+          });
+          if (routed.targetAgentId !== payload.agent.id) {
+            log(`自动跟进归属父级会话 ${routed.targetAgentId}（发消息子会话 ${payload.agent.id}）`);
+          }
           log(`识别到外发飞书消息：${target.chatId}`);
           const result = await service.autoWatch({
             chatId: target.chatId,
             threadId: target.threadId,
             sentMessageId: send.sentMessageIds[0] ?? send.messageId,
-            targetAgentId: payload.agent.id,
+            targetAgentId: routed.targetAgentId,
             targetWorkspaceId: payload.agent.workspaceId,
             autoFollowGroupChat: values.autoFollowGroupChat,
             settings: values,
@@ -318,6 +330,7 @@ export default function contribute(server: PluginServerContext) {
   // fires agent.close.after even though the sleeping session can still be
   // woken normally. Only agent.archive.after means the agent is retired.
   server.addHook("agent.archive.after", async (payload) => {
+    agentLabels.delete(payload.agent.id);
     try {
       await service.releaseFollowupsOfAgent(payload.agent.id);
     } catch (error) {
@@ -328,6 +341,8 @@ export default function contribute(server: PluginServerContext) {
   server.addHook("agent.open.before", async (payload, context) => {
     latestPaseo = context.paseo;
     const request = payload.request;
+    if (request.labels) agentLabels.set(request.agentId, request.labels);
+    else agentLabels.delete(request.agentId);
 
     const existing = new Set(request.tools.map((tool) => tool.name));
     const tools = buildFollowupTools({

@@ -54,3 +54,27 @@ export function resolveTargetAgent(input: TargetResolutionInput): TargetResoluti
     note: "没有可用的父级会话，跟进结果会回到调用方会话。",
   };
 }
+
+export interface AutoFollowTargetInput {
+  /** The agent whose turn sent the Feishu message. */
+  senderAgentId: string;
+  /** `agent.parentAgentId` from the turn hook payload. */
+  parentAgentId?: string | null;
+  /** Session labels captured when the sending agent opened. */
+  labels?: Readonly<Record<string, string>> | null;
+}
+
+/**
+ * Ownership for `autoFollowAfterSend`: a subagent that sends a Feishu message on
+ * its parent's behalf must bind the follow-up to the top-level parent session,
+ * matching `watch_feishu_followup`'s default `wakeParent: true`, so the follow-up
+ * is not released when the short-lived subagent is archived.
+ */
+export function resolveAutoFollowTarget(input: AutoFollowTargetInput): TargetResolution {
+  return resolveTargetAgent({
+    callerAgentId: input.senderAgentId,
+    parentAgentId: input.parentAgentId,
+    labels: input.labels ?? null,
+    wakeParent: true,
+  });
+}

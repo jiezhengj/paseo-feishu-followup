@@ -865,8 +865,8 @@ test("upsertFeishuSystemPrompt appends the latest prompt when none exists yet", 
 });
 
 test("FEISHU_SYSTEM_PROMPT tells agents to call watch_feishu_followup right after sending in any chat", () => {
-  assert.match(FEISHU_SYSTEM_PROMPT, /私聊、话题群、普通群皆然/);
-  assert.match(FEISHU_SYSTEM_PROMPT, /立刻顺手调用一次 watch_feishu_followup/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /私聊、话题群还是普通大群/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /一律必须调用 watch_feishu_followup/);
   assert.match(FEISHU_SYSTEM_PROMPT, /普通群外发后也自动跟进/);
   assert.match(FEISHU_SYSTEM_PROMPT, /防漏兜底/);
 });
@@ -1005,4 +1005,17 @@ test("service.resync corrects stale botBacked follow-ups when the bot is not in 
 test("DEFAULT_SETTINGS enables autoFollowGroupChat by default", () => {
   assert.equal(DEFAULT_SETTINGS.autoFollowGroupChat, true);
   assert.equal(feishuSettingsSchema.parse({}).autoFollowGroupChat, true);
+});
+
+test("FEISHU_SYSTEM_PROMPT requires watching task/awaiting-reply sends and forbids skipping due to group size or history", () => {
+  assert.match(FEISHU_SYSTEM_PROMPT, /必须挂监听/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /@人派活|派活/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /等回执/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /无论私聊.*普通大群/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /严禁.*怕刷屏/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /历史.*关闭过该群监听/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /无需挂监听/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /纯单向播报/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /日报.*发布通告.*告警/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /父级主控/);
 });
