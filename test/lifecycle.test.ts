@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import type { PaseoApiLike } from "../server/agent-waker.ts";
@@ -533,4 +534,14 @@ test("one poll batch orders by the Feishu timestamp", async () => {
   } finally {
     await cleanup();
   }
+});
+
+test("agent hooks release follow-ups only on archive, never on runtime close", () => {
+  const source = readFileSync(join(process.cwd(), "index.server.ts"), "utf8");
+  // Paseo recycles an idle agent runtime after ~1h (`Collected idle agent runtime`),
+  // firing agent.close.after even though the sleeping session can be woken again.
+  assert.equal(source.includes('addHook("agent.close.after"'), false);
+  assert.equal(source.includes('addHook("agent.archive.after"'), true);
+  const archiveBlock = source.slice(source.indexOf('addHook("agent.archive.after"'));
+  assert.equal(archiveBlock.includes("releaseFollowupsOfAgent(payload.agent.id)"), true);
 });

@@ -313,14 +313,10 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.addHook("agent.close.after", async (payload) => {
-    try {
-      await service.releaseFollowupsOfAgent(payload.agent.id);
-    } catch (error) {
-      log("释放已关闭会话的跟进失败", error);
-    }
-  });
-
+  // Do NOT release follow-ups on agent.close.after: Paseo recycles an idle
+  // agent runtime after ~1 hour (`Collected idle agent runtime`), which also
+  // fires agent.close.after even though the sleeping session can still be
+  // woken normally. Only agent.archive.after means the agent is retired.
   server.addHook("agent.archive.after", async (payload) => {
     try {
       await service.releaseFollowupsOfAgent(payload.agent.id);
