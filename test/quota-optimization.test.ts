@@ -864,9 +864,8 @@ test("upsertFeishuSystemPrompt appends the latest prompt when none exists yet", 
   assert.deepEqual(upsertFeishuSystemPrompt([]), [FEISHU_SYSTEM_PROMPT]);
 });
 
-test("FEISHU_SYSTEM_PROMPT tells agents to call watch_feishu_followup right after sending in any chat", () => {
-  assert.match(FEISHU_SYSTEM_PROMPT, /私聊、话题群还是普通群/);
-  assert.match(FEISHU_SYSTEM_PROMPT, /立刻调用 watch_feishu_followup/);
+test("FEISHU_SYSTEM_PROMPT tells agents to call watch_feishu_followup by default after sending", () => {
+  assert.match(FEISHU_SYSTEM_PROMPT, /通过 lark-cli 对外发出飞书消息后，默认调用 watch_feishu_followup/);
   assert.match(FEISHU_SYSTEM_PROMPT, /普通群外发后也自动跟进/);
   assert.match(FEISHU_SYSTEM_PROMPT, /防漏兜底/);
 });
@@ -1007,16 +1006,18 @@ test("DEFAULT_SETTINGS enables autoFollowGroupChat by default", () => {
   assert.equal(feishuSettingsSchema.parse({}).autoFollowGroupChat, true);
 });
 
-test("FEISHU_SYSTEM_PROMPT decides by expected reply and forbids skipping due to group size or history", () => {
-  assert.match(FEISHU_SYSTEM_PROMPT, /唯一判断标准.*是否期待对方的后续回复/);
-  assert.match(FEISHU_SYSTEM_PROMPT, /期待对方回复或确认/);
-  assert.match(FEISHU_SYSTEM_PROMPT, /无论私聊、话题群还是普通群/);
-  assert.match(FEISHU_SYSTEM_PROMPT, /立刻调用 watch_feishu_followup/);
+test("FEISHU_SYSTEM_PROMPT defaults to watching, when unsure watch, and forbids skipping due to group size or history", () => {
+  assert.match(FEISHU_SYSTEM_PROMPT, /默认挂监听，拿不准就挂/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /默认调用 watch_feishu_followup 建立跟进/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /明确把握.*纯粹是单向输出.*不需要对方任何后续回复/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /用户明确交代不用跟进/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /拿不准时一律先挂上/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /close_feishu_followup/);
   assert.match(FEISHU_SYSTEM_PROMPT, /群人数多、怕打扰或历史上曾关闭过该会话跟进/);
   assert.match(FEISHU_SYSTEM_PROMPT, /委派给子会话的指令中禁止挂监听/);
-  assert.match(FEISHU_SYSTEM_PROMPT, /纯单向发送、不期待回复的消息无需挂监听/);
   assert.match(FEISHU_SYSTEM_PROMPT, /自定义机器人 Webhook/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /AI 分身身份/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /父级主控/);
   // Keep the prompt generic: no concrete business scenarios hard-coded.
   assert.doesNotMatch(FEISHU_SYSTEM_PROMPT, /日报|简报|告警|派活|催办|追进度/);
-  assert.match(FEISHU_SYSTEM_PROMPT, /父级主控/);
 });
