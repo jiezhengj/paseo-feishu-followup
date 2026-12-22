@@ -534,6 +534,7 @@ test("bot-backed group followups are skipped by FollowupEngine polling and woken
       },
       log: () => undefined,
       now: () => NOW,
+      coalesceDelayMs: 0,
     });
 
     const delivered = await botEngine.handleEventLine(
@@ -652,6 +653,7 @@ async function botEngineHarness(
     },
     log: () => undefined,
     now: () => NOW,
+    coalesceDelayMs: 0,
   });
   return { store, engine, wakes, cleanup };
 }

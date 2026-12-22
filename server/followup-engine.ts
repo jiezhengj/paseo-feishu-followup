@@ -109,6 +109,35 @@ export function isFollowupOverReplyLimit(
   return followup.replyCount >= maxReplies;
 }
 
+function parseLarkTimestamp(value: string): number {
+  const trimmed = value.trim();
+  if (!trimmed) return Number.POSITIVE_INFINITY;
+  if (/^\d+$/.test(trimmed)) {
+    const numeric = Number(trimmed);
+    // 10-digit values are epoch seconds, 13-digit values are epoch milliseconds.
+    return trimmed.length <= 10 ? numeric * 1000 : numeric;
+  }
+  const parsed = Date.parse(trimmed.includes(" ") ? trimmed.replace(" ", "T") : trimmed);
+  return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+}
+
+/**
+ * Orders messages oldest-first (supplied pages are often newest-first), so a
+ * merged wake-up reads in the natural order: earlier message on top.
+ */
+export function sortMessagesChronologically(
+  messages: readonly RawLarkMessage[],
+): RawLarkMessage[] {
+  return messages
+    .map((message, index) => ({
+      message,
+      index,
+      time: parseLarkTimestamp(message.createTime),
+    }))
+    .sort((left, right) => left.time - right.time || left.index - right.index)
+    .map((entry) => entry.message);
+}
+
 export function buildReplyWakeText(
   followup: FeishuFollowup,
   replies: readonly RawLarkMessage[],
@@ -116,8 +145,9 @@ export function buildReplyWakeText(
 ): string {
   const where = followup.chatName || followup.chatId;
   const threadNote = followup.threadId ? `，thread_id: ${followup.threadId}` : "";
-  const preview = replies
-    .slice(0, 5)
+  const ordered = sortMessagesChronologically(replies);
+  const preview = ordered
+    .slice(0, 20)
     .map((reply) => {
       const sender = reply.senderName || reply.senderId || "未知成员";
       const trimmed = reply.content.trim();
@@ -134,7 +164,7 @@ export function buildReplyWakeText(
       return `- ${sender}（${meta}）：\n${body}`;
     })
     .join("\n\n");
-  const extra = replies.length > 5 ? `\n- 另有 ${replies.length - 5} 条新回复` : "";
+  const extra = ordered.length > 20 ? `\n- 另有 ${ordered.length - 20} 条新回复` : "";
   return [
     `飞书跟进「${followup.label}」在「${where}」（chat_id: ${followup.chatId}${threadNote}）收到 ${replies.length} 条新回复（跟进已持续 ${formatAge(followup.createdAt, now)}）。`,
     `当前跟进目标：${followup.label}。等待的是这个对话围绕该目标的后续答复。`,
@@ -507,7 +537,7 @@ export class FollowupEngine {
         .snapshot()
         .followups.find((entry) => entry.id === followup.id);
       if (!latest || latest.status !== "active") continue;
-      const replies = selectNewReplies(messages, latest, myOpenId);
+      const replies = sortMessagesChronologically(selectNewReplies(messages, latest, myOpenId));
       if (replies.length === 0) continue;
       try {
         await this.deps.wake(latest.targetAgentId, buildReplyWakeText(latest, replies, now));

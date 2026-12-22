@@ -199,6 +199,7 @@ test("BotEventEngine feeds bound groups in real time with zero API polling", asy
       },
       log: () => undefined,
       now: () => NOW,
+      coalesceDelayMs: 0,
     });
 
     const delivered = await botEngine.handleEventLine(
@@ -248,6 +249,7 @@ test("BotEventEngine wakes mention-only bindings when myOpenId is mentioned", as
       },
       log: () => undefined,
       now: () => NOW,
+      coalesceDelayMs: 0,
     });
 
     const skipped = await botEngine.handleEventLine(

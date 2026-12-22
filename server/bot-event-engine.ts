@@ -1,13 +1,14 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { FeishuSettingsValues } from "../shared/settings.ts";
-import type { BotEventState, RawLarkMessage } from "../shared/types.ts";
+import type { BotEventState, InboxItem, RawLarkMessage } from "../shared/types.ts";
 import {
   buildReplyWakeText,
   selectNewReplies,
+  sortMessagesChronologically,
 } from "./followup-engine.ts";
 import {
   bindingShouldTrigger,
-  buildBindingWakePrompt,
+  buildBindingBatchWakePrompt,
   isBotMessage,
   parseGroupAllowlist,
   selectInboxCandidates,
@@ -94,6 +95,33 @@ export interface BotEventEngineDeps {
   now?: () => number;
   spawnFn?: typeof spawn;
   onStateChange?: () => void;
+  /**
+   * Debounce window for coalescing consecutive messages into one wake-up.
+   * Default 8000ms; `<= 0` delivers every message immediately.
+   */
+  coalesceDelayMs?: number;
+  /** Hard cap from the first buffered message before a batch must flush. Default 25000ms. */
+  coalesceMaxWaitMs?: number;
+}
+
+const DEFAULT_COALESCE_DELAY_MS = 8_000;
+const DEFAULT_COALESCE_MAX_WAIT_MS = 25_000;
+
+interface PendingTimers {
+  debounce: ReturnType<typeof setTimeout> | null;
+  maxWait: ReturnType<typeof setTimeout> | null;
+}
+
+interface PendingFollowupBatch {
+  ids: Set<string>;
+  messages: RawLarkMessage[];
+  timers: PendingTimers;
+}
+
+interface PendingBindingBatch {
+  ids: Set<string>;
+  items: InboxItem[];
+  timers: PendingTimers;
 }
 
 /**
@@ -126,8 +154,98 @@ export class BotEventEngine {
     this.deps = deps;
   }
 
+  private readonly pendingFollowups = new Map<string, PendingFollowupBatch>();
+  private readonly pendingBindings = new Map<string, PendingBindingBatch>();
+
   private now(): number {
     return this.deps.now ? this.deps.now() : Date.now();
+  }
+
+  private coalesceDelayMs(): number {
+    return this.deps.coalesceDelayMs ?? DEFAULT_COALESCE_DELAY_MS;
+  }
+
+  private coalesceMaxWaitMs(): number {
+    return this.deps.coalesceMaxWaitMs ?? DEFAULT_COALESCE_MAX_WAIT_MS;
+  }
+
+  private scheduleTimers(timers: PendingTimers, flush: () => void): void {
+    if (timers.debounce) clearTimeout(timers.debounce);
+    timers.debounce = setTimeout(() => {
+      timers.debounce = null;
+      flush();
+    }, Math.max(this.coalesceDelayMs(), 0));
+    timers.debounce.unref?.();
+    if (!timers.maxWait) {
+      timers.maxWait = setTimeout(() => {
+        timers.maxWait = null;
+        flush();
+      }, Math.max(this.coalesceMaxWaitMs(), 0));
+      timers.maxWait.unref?.();
+    }
+  }
+
+  private clearTimers(timers: PendingTimers): void {
+    if (timers.debounce) {
+      clearTimeout(timers.debounce);
+      timers.debounce = null;
+    }
+    if (timers.maxWait) {
+      clearTimeout(timers.maxWait);
+      timers.maxWait = null;
+    }
+  }
+
+  private enqueueFollowupMessage(followupId: string, message: RawLarkMessage): void {
+    let batch = this.pendingFollowups.get(followupId);
+    if (!batch) {
+      batch = { ids: new Set(), messages: [], timers: { debounce: null, maxWait: null } };
+      this.pendingFollowups.set(followupId, batch);
+    }
+    batch.ids.add(message.messageId);
+    batch.messages.push(message);
+    const batchRef = batch;
+    this.scheduleTimers(batchRef.timers, () => {
+      this.pendingFollowups.delete(followupId);
+      this.clearTimers(batchRef.timers);
+      void this.deliverFollowupBatch(followupId, batchRef.messages, "").catch((error) =>
+        this.deps.log("机器人事件合并唤醒跟进会话失败", error),
+      );
+    });
+  }
+
+  private enqueueBindingItem(bindingId: string, item: InboxItem): void {
+    let batch = this.pendingBindings.get(bindingId);
+    if (!batch) {
+      batch = { ids: new Set(), items: [], timers: { debounce: null, maxWait: null } };
+      this.pendingBindings.set(bindingId, batch);
+    }
+    batch.ids.add(item.messageId);
+    batch.items.push(item);
+    const batchRef = batch;
+    this.scheduleTimers(batchRef.timers, () => {
+      this.pendingBindings.delete(bindingId);
+      this.clearTimers(batchRef.timers);
+      void this.deliverBindingBatch(bindingId, batchRef.items, this.now()).catch((error) =>
+        this.deps.log("机器人事件合并唤醒绑定会话失败", error),
+      );
+    });
+  }
+
+  /** Immediately flushes every buffered batch (tests, graceful shutdown). */
+  async flushPending(): Promise<void> {
+    const followups = [...this.pendingFollowups.entries()];
+    this.pendingFollowups.clear();
+    for (const [, batch] of followups) this.clearTimers(batch.timers);
+    for (const [followupId, batch] of followups) {
+      await this.deliverFollowupBatch(followupId, batch.messages, "");
+    }
+    const bindings = [...this.pendingBindings.entries()];
+    this.pendingBindings.clear();
+    for (const [, batch] of bindings) this.clearTimers(batch.timers);
+    for (const [bindingId, batch] of bindings) {
+      await this.deliverBindingBatch(bindingId, batch.items, this.now());
+    }
   }
 
   snapshot(): BotEventState {
@@ -142,6 +260,10 @@ export class BotEventEngine {
   stop(): void {
     this.stopped = true;
     this.clearReconnect();
+    for (const batch of this.pendingFollowups.values()) this.clearTimers(batch.timers);
+    this.pendingFollowups.clear();
+    for (const batch of this.pendingBindings.values()) this.clearTimers(batch.timers);
+    this.pendingBindings.clear();
     this.stopChild();
     this.updateState({
       status: "idle",
@@ -246,29 +368,24 @@ export class BotEventEngine {
         item.chatId === message.chatId,
     );
     for (const followup of matchingFollowups) {
-      const replies = selectNewReplies([message], followup, myOpenId);
-      if (replies.length === 0) continue;
-      try {
-        await this.deps.wake(followup.targetAgentId, buildReplyWakeText(followup, replies, now));
-      } catch (error) {
-        this.deps.log(`机器人事件唤醒跟进会话失败：${followup.targetAgentId}`, error);
+      // Buffered ids count as seen so a repeat delivery never gets queued twice
+      // or leaks into the unbound inbox while the debounce window is open.
+      const pending = this.pendingFollowups.get(followup.id);
+      if (pending?.ids.has(message.messageId)) {
+        deliveredAny = true;
         continue;
       }
+      const seen = pending
+        ? { ...followup, seenMessageIds: [...followup.seenMessageIds, ...pending.ids] }
+        : followup;
+      const replies = selectNewReplies([message], seen, myOpenId);
+      if (replies.length === 0) continue;
       deliveredAny = true;
-      await this.deps.store.update((draft) => {
-        const target = draft.followups.find((entry) => entry.id === followup.id);
-        if (target) {
-          target.seenMessageIds = [
-            ...new Set([...target.seenMessageIds, message.messageId]),
-          ].slice(-200);
-          target.replyCount += 1;
-          target.lastReplyAt = now;
-          target.updatedAt = now;
-        }
-        draft.seenMessageIds = [
-          ...new Set([...draft.seenMessageIds, message.messageId]),
-        ].slice(-3000);
-      });
+      if (this.coalesceDelayMs() <= 0) {
+        await this.deliverFollowupBatch(followup.id, [message], myOpenId);
+      } else {
+        this.enqueueFollowupMessage(followup.id, message);
+      }
     }
 
     // 2) Deliver to enabled group bindings (skip if muted or already known).
@@ -286,40 +403,26 @@ export class BotEventEngine {
           (candidate) => candidate.enabled && candidate.chatId === message.chatId,
         );
 
-    if (binding && !known.has(message.messageId)) {
-      const enriched: RawLarkMessage = {
-        ...message,
-        chatName:
-          message.chatName || binding.chatName || state.chatCache[message.chatId]?.name || "",
-      };
-      const item = toInboxItem(enriched, now);
-      if (bindingShouldTrigger(binding, item)) {
-        try {
-          await this.deps.wake(binding.targetAgentId, buildBindingWakePrompt(item, binding));
-        } catch (error) {
-          this.deps.log(`机器人事件唤起绑定会话失败：${binding.chatId}`, error);
-          return deliveredAny;
+    if (binding) {
+      const pending = this.pendingBindings.get(binding.id);
+      if (pending?.ids.has(message.messageId)) return true;
+      if (!known.has(message.messageId)) {
+        const enriched: RawLarkMessage = {
+          ...message,
+          chatName:
+            message.chatName || binding.chatName || state.chatCache[message.chatId]?.name || "",
+        };
+        const item = toInboxItem(enriched, now);
+        if (bindingShouldTrigger(binding, item)) {
+          if (this.coalesceDelayMs() <= 0) {
+            const delivered = await this.deliverBindingBatch(binding.id, [item], now);
+            return delivered || deliveredAny;
+          }
+          this.enqueueBindingItem(binding.id, item);
+          // The binding already owns this message: never add a second card,
+          // not even while the debounce window is still open.
+          return true;
         }
-
-        item.dispatchedAt = now;
-        item.dispatchedAgentId = binding.targetAgentId;
-
-        await this.deps.store.update((draft) => {
-          if (!draft.inboxItems.some((entry) => entry.messageId === item.messageId)) {
-            draft.inboxItems = [...draft.inboxItems, item];
-          }
-          draft.seenMessageIds = [
-            ...new Set([...draft.seenMessageIds, item.messageId]),
-          ].slice(-3000);
-          const target = draft.groupBindings.find((entry) => entry.id === binding.id);
-          if (target) {
-            target.lastTriggeredAt = now;
-            target.triggerCount += 1;
-            target.updatedAt = now;
-          }
-        });
-        // The binding already reported this message: never add a second card.
-        return true;
       }
     }
 
@@ -371,6 +474,104 @@ export class BotEventEngine {
       draft.seenMessageIds = [
         ...new Set([...draft.seenMessageIds, ...fresh.map((item) => item.messageId)]),
       ].slice(-3000);
+    });
+    return true;
+  }
+
+  private async deliverFollowupBatch(
+    followupId: string,
+    messages: readonly RawLarkMessage[],
+    fallbackOpenId: string,
+  ): Promise<void> {
+    await this.deps.store.load();
+    const snapshot = this.deps.store.snapshot();
+    const followup = snapshot.followups.find((entry) => entry.id === followupId);
+    if (!followup || followup.status !== "active") return;
+    const myOpenId = fallbackOpenId || snapshot.meta.myOpenId.trim();
+    const ordered = sortMessagesChronologically(messages);
+    const replies = selectNewReplies(ordered, followup, myOpenId);
+    if (replies.length === 0) return;
+    const now = this.now();
+    try {
+      await this.deps.wake(followup.targetAgentId, buildReplyWakeText(followup, replies, now));
+    } catch (error) {
+      this.deps.log(`机器人事件唤醒跟进会话失败：${followup.targetAgentId}`, error);
+      return;
+    }
+    await this.deps.store.update((draft) => {
+      const target = draft.followups.find((entry) => entry.id === followupId);
+      const ids = replies.map((reply) => reply.messageId);
+      if (target) {
+        target.seenMessageIds = [...new Set([...target.seenMessageIds, ...ids])].slice(-200);
+        target.replyCount += replies.length;
+        target.lastReplyAt = now;
+        target.updatedAt = now;
+      }
+      draft.seenMessageIds = [...new Set([...draft.seenMessageIds, ...ids])].slice(-3000);
+    });
+  }
+
+  private async deliverBindingBatch(
+    bindingId: string,
+    items: readonly InboxItem[],
+    now: number,
+  ): Promise<boolean> {
+    await this.deps.store.load();
+    const snapshot = this.deps.store.snapshot();
+    const binding = snapshot.groupBindings.find(
+      (entry) => entry.id === bindingId && entry.enabled,
+    );
+    if (!binding) return false;
+    const known = new Set([
+      ...snapshot.inboxItems.map((item) => item.messageId),
+      ...snapshot.seenMessageIds,
+    ]);
+    const fresh = items.filter((item) => !known.has(item.messageId));
+    if (fresh.length === 0) return false;
+    const ordered = sortMessagesChronologically(
+      fresh.map((item) => ({
+        messageId: item.messageId,
+        chatId: item.chatId,
+        chatType: item.chatType,
+        chatName: item.chatName,
+        senderId: item.senderId,
+        senderName: item.senderName,
+        senderType: "user",
+        isBot: false,
+        content: item.content,
+        msgType: "text",
+        createTime: item.createTime,
+        threadId: item.threadId,
+        deleted: false,
+        appLink: item.appLink,
+      })),
+    ).map((message) => fresh.find((item) => item.messageId === message.messageId) ?? fresh[0]);
+    try {
+      await this.deps.wake(binding.targetAgentId, buildBindingBatchWakePrompt(ordered, binding));
+    } catch (error) {
+      this.deps.log(`机器人事件唤起绑定会话失败：${binding.chatId}`, error);
+      return false;
+    }
+    const dispatched = ordered.map((item) => ({
+      ...item,
+      dispatchedAt: now,
+      dispatchedAgentId: binding.targetAgentId,
+    }));
+    await this.deps.store.update((draft) => {
+      const existing = new Set(draft.inboxItems.map((entry) => entry.messageId));
+      draft.inboxItems = [
+        ...draft.inboxItems,
+        ...dispatched.filter((item) => !existing.has(item.messageId)),
+      ];
+      draft.seenMessageIds = [
+        ...new Set([...draft.seenMessageIds, ...dispatched.map((item) => item.messageId)]),
+      ].slice(-3000);
+      const target = draft.groupBindings.find((entry) => entry.id === binding.id);
+      if (target) {
+        target.lastTriggeredAt = now;
+        target.triggerCount += dispatched.length;
+        target.updatedAt = now;
+      }
     });
     return true;
   }

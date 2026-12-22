@@ -116,6 +116,30 @@ export function bindingShouldTrigger(binding: GroupBinding, item: InboxItem): bo
   return item.isMention ? binding.triggerOnMention : binding.triggerOnAllMessages;
 }
 
+function bindingReplyInstruction(binding: GroupBinding): string {
+  return binding.replyMode === "agent_can_reply"
+    ? "该群已授权自动跟进回复，你可以评估后直接通过 `lark-cli` 回复，并在本会话向用户汇报已发内容。回复后若要立刻被这条消息的后续回复唤醒，就调用 watch_feishu_followup（幂等）：chatId 用本群，threadId 用这条消息的话题；插件自带的自动跟进要等本轮结束才补建，本轮中途查不到属于正常。"
+    : "请先拟定回复草稿给用户确认，不要直接向飞书发送。";
+}
+
+function inboxItemTime(item: InboxItem): number {
+  const trimmed = item.createTime.trim();
+  if (!trimmed) return Number.POSITIVE_INFINITY;
+  if (/^\d+$/.test(trimmed)) {
+    const numeric = Number(trimmed);
+    return trimmed.length <= 10 ? numeric * 1000 : numeric;
+  }
+  const parsed = Date.parse(trimmed.includes(" ") ? trimmed.replace(" ", "T") : trimmed);
+  return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+}
+
+function sortInboxItemsChronologically(items: readonly InboxItem[]): InboxItem[] {
+  return items
+    .map((item, index) => ({ item, index, time: inboxItemTime(item) }))
+    .sort((left, right) => left.time - right.time || left.index - right.index)
+    .map((entry) => entry.item);
+}
+
 /** Prompt sent to the bound session, including the exact ids an agent may act on. */
 export function buildBindingWakePrompt(item: InboxItem, binding: GroupBinding): string {
   const sender = item.senderName || item.senderId || "未知成员";
@@ -126,10 +150,7 @@ export function buildBindingWakePrompt(item: InboxItem, binding: GroupBinding): 
       : trimmed || "（没有文本内容）";
   const threadLine = item.threadId ? `话题 thread_id：${item.threadId}` : "";
   const link = item.appLink ? `飞书直达链接：${item.appLink}` : "飞书直达链接：无";
-  const instruction =
-    binding.replyMode === "agent_can_reply"
-      ? "该群已授权自动跟进回复，你可以评估后直接通过 `lark-cli` 回复，并在本会话向用户汇报已发内容。回复后若要立刻被这条消息的后续回复唤醒，就调用 watch_feishu_followup（幂等）：chatId 用本群，threadId 用这条消息的话题；插件自带的自动跟进要等本轮结束才补建，本轮中途查不到属于正常。"
-      : "请先拟定回复草稿给用户确认，不要直接向飞书发送。";
+  const instruction = bindingReplyInstruction(binding);
   return [
     `飞书群「${binding.chatName || item.chatName || item.chatId}」有新消息，这个群已经和当前会话长期绑定。`,
     `群 chat_id：${item.chatId}`,
@@ -142,6 +163,49 @@ export function buildBindingWakePrompt(item: InboxItem, binding: GroupBinding): 
     "",
     instruction,
   ].join("\n");
+}
+
+/**
+ * Prompt for a batch of bound-group messages coalesced into a single wake-up.
+ * A single message reuses {@link buildBindingWakePrompt} verbatim.
+ */
+export function buildBindingBatchWakePrompt(
+  items: readonly InboxItem[],
+  binding: GroupBinding,
+): string {
+  if (items.length === 0) return "";
+  if (items.length === 1) return buildBindingWakePrompt(items[0], binding);
+  const ordered = sortInboxItemsChronologically(items);
+  const shown = ordered.slice(0, 20);
+  const chatLabel = binding.chatName || ordered[0].chatName || ordered[0].chatId;
+  const lines = [
+    `飞书群「${chatLabel}」有新消息，这个群已经和当前会话长期绑定。`,
+    `群 chat_id：${binding.chatId}`,
+    `本次共收到 ${ordered.length} 条新消息（按时间顺序，最多展示前 20 条）：`,
+    "",
+  ];
+  shown.forEach((item, index) => {
+    const sender = item.senderName || item.senderId || "未知成员";
+    const trimmed = item.content.trim();
+    const body =
+      trimmed.length > 6000
+        ? `${trimmed.slice(0, 6000)}…（正文过长已截断，请按 message_id 拉取全文）`
+        : trimmed || "（没有文本内容）";
+    const meta = [
+      `发送人：${sender}`,
+      `message_id：${item.messageId}`,
+      item.threadId ? `thread_id：${item.threadId}` : "",
+      `飞书直达链接：${item.appLink || "无"}`,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    lines.push(`### 第 ${index + 1} 条 · ${meta}`, body, "");
+  });
+  if (ordered.length > 20) {
+    lines.push(`【另有 ${ordered.length - 20} 条新消息未展开，请按需通过 message_id 拉取】`, "");
+  }
+  lines.push(bindingReplyInstruction(binding));
+  return lines.join("\n");
 }
 
 export interface InboxCandidateOptions {
