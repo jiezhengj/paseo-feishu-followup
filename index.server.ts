@@ -307,6 +307,7 @@ export default function contribute(server: PluginServerContext) {
             threadId: target.threadId,
             sentMessageId: send.sentMessageIds[0] ?? send.messageId,
             targetAgentId: routed.targetAgentId,
+            senderAgentId: payload.agent.id,
             targetWorkspaceId: payload.agent.workspaceId,
             autoFollowGroupChat: values.autoFollowGroupChat,
             settings: values,

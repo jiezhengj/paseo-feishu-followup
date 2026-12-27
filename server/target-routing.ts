@@ -2,6 +2,22 @@
 
 export const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 
+/** Session label marking a subagent as the dedicated owner for its watches. */
+export const WATCH_OWNER_LABEL = "feishu.watch-owner";
+
+export function prefersSelfWatchOwner(
+  labels: Readonly<Record<string, string>> | null | undefined,
+): boolean {
+  const value = labels?.[WATCH_OWNER_LABEL];
+  return typeof value === "string" && value.trim().toLowerCase() === "self";
+}
+
+/** Only `auto-send` is an automatic fallback; every other recorded source is explicit. */
+export function isExplicitTargetSource(source: string): boolean {
+  const trimmed = source.trim();
+  return trimmed !== "" && trimmed !== "auto-send";
+}
+
 export type TargetSource = "explicit" | "parent-label" | "parent-context" | "caller";
 
 export interface TargetResolutionInput {
@@ -41,6 +57,9 @@ export function resolveTargetAgent(input: TargetResolutionInput): TargetResoluti
 
   const caller = clean(input.callerAgentId);
   if (input.wakeParent === false) return { targetAgentId: caller, source: "caller" };
+  if (input.wakeParent !== true && prefersSelfWatchOwner(input.labels)) {
+    return { targetAgentId: caller, source: "caller" };
+  }
 
   const labeled = parentAgentIdFromLabels(input.labels);
   if (labeled) return { targetAgentId: labeled, source: "parent-label" };
@@ -75,6 +94,6 @@ export function resolveAutoFollowTarget(input: AutoFollowTargetInput): TargetRes
     callerAgentId: input.senderAgentId,
     parentAgentId: input.parentAgentId,
     labels: input.labels ?? null,
-    wakeParent: true,
+    wakeParent: !prefersSelfWatchOwner(input.labels),
   });
 }

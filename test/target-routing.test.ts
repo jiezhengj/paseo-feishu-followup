@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   PARENT_AGENT_ID_LABEL,
+  WATCH_OWNER_LABEL,
+  isExplicitTargetSource,
   parentAgentIdFromLabels,
+  prefersSelfWatchOwner,
   resolveTargetAgent,
   resolveAutoFollowTarget,
 } from "../server/target-routing.ts";
@@ -106,4 +109,58 @@ test("autoFollowAfterSend keeps a top-level sender on itself", () => {
   });
   assert.equal(result.targetAgentId, "agent_main");
   assert.equal(result.source, "caller");
+});
+
+test("self watch-owner label keeps target ownership on the calling subagent", () => {
+  const labels = { [WATCH_OWNER_LABEL]: " Self " };
+  assert.equal(prefersSelfWatchOwner(labels), true);
+  assert.equal(prefersSelfWatchOwner({ [WATCH_OWNER_LABEL]: "agent" }), false);
+  assert.equal(prefersSelfWatchOwner(undefined), false);
+
+  const result = resolveTargetAgent({
+    callerAgentId: "agent_sub",
+    parentAgentId: "agent_parent",
+    labels: { [WATCH_OWNER_LABEL]: "self", [PARENT_AGENT_ID_LABEL]: "agent_label" },
+  });
+  assert.equal(result.targetAgentId, "agent_sub");
+  assert.equal(result.source, "caller");
+
+  const auto = resolveAutoFollowTarget({
+    senderAgentId: "agent_sub",
+    parentAgentId: "agent_parent",
+    labels: { [WATCH_OWNER_LABEL]: "self" },
+  });
+  assert.equal(auto.targetAgentId, "agent_sub");
+  assert.equal(auto.source, "caller");
+});
+
+test("wakeParent true and explicit targets still win over self watch-owner", () => {
+  const labels = { [WATCH_OWNER_LABEL]: "self" };
+  const parent = resolveTargetAgent({
+    callerAgentId: "agent_sub",
+    parentAgentId: "agent_parent",
+    wakeParent: true,
+    labels,
+  });
+  assert.equal(parent.targetAgentId, "agent_parent");
+  assert.equal(parent.source, "parent-context");
+
+  const explicit = resolveTargetAgent({
+    targetAgentId: "agent_chosen",
+    callerAgentId: "agent_sub",
+    parentAgentId: "agent_parent",
+    labels,
+  });
+  assert.equal(explicit.targetAgentId, "agent_chosen");
+  assert.equal(explicit.source, "explicit");
+});
+
+test("only auto-send is treated as an automatic target source", () => {
+  assert.equal(isExplicitTargetSource("explicit"), true);
+  assert.equal(isExplicitTargetSource("caller"), true);
+  assert.equal(isExplicitTargetSource("parent-label"), true);
+  assert.equal(isExplicitTargetSource("parent-context"), true);
+  assert.equal(isExplicitTargetSource("inbox-dispatch"), true);
+  assert.equal(isExplicitTargetSource(" auto-send "), false);
+  assert.equal(isExplicitTargetSource(""), false);
 });

@@ -37,6 +37,7 @@ import {
 import { LarkCommandError } from "./lark-command.ts";
 import { isQuietHours } from "./quiet-hours.ts";
 import { FeishuStore, pruneInboxItems, pruneMutedChats } from "./store.ts";
+import { isExplicitTargetSource } from "./target-routing.ts";
 
 /**
  * Newest first. A poll batch stamps one `seenAt` on every message it found, so
@@ -272,6 +273,8 @@ export interface AutoWatchInput {
   threadId?: string;
   sentMessageId?: string;
   targetAgentId: string;
+  /** The agent whose turn sent the message; used to protect dedicated ownership. */
+  senderAgentId?: string;
   targetWorkspaceId?: string | null;
   autoFollowGroupChat: boolean;
   settings: FeishuSettingsValues;
@@ -888,7 +891,7 @@ export class FeishuFollowupService {
   async autoWatch(input: AutoWatchInput): Promise<{ created: boolean; reason: string; id?: string }> {
     const chatId = input.chatId.trim();
     if (!chatId) return { created: false, reason: "缺少会话 id" };
-    const targetAgentId = input.targetAgentId.trim();
+    let targetAgentId = input.targetAgentId.trim();
     if (!targetAgentId) return { created: false, reason: "缺少目标会话 id" };
 
     const client = this.clientFor(input.settings);
@@ -908,20 +911,49 @@ export class FeishuFollowupService {
 
     await this.store.load();
     const threadId = decision.scope === "thread" ? decision.threadId : "";
+    const senderAgentId = (input.senderAgentId ?? "").trim();
     // A direct chat with a bot or an app never gets a human reply, so a
     // follow-up there would wake nobody and time out later.
     if (decision.scope === "chat" && chatMode === "p2p" && (await this.isBotDirectChat(client, chatId))) {
       return { created: false, reason: "私聊对方是机器人，不建立跟进" };
     }
-    // One active follow-up per conversation and topic. The same target session
-    // keeps it; a different one takes it over, because whoever sent last is the
-    // session that needs the reply. The old record is closed through `watch`
-    // and kept in the history.
+    // Rule A: a group bound to the sending subagent keeps that subagent as the
+    // owner; automatic follow-up must not hand the group up to the parent.
+    if (senderAgentId !== "") {
+      const boundToSender = this.store
+        .snapshot()
+        .groupBindings.some(
+          (binding) =>
+            binding.enabled &&
+            binding.chatId === chatId &&
+            binding.targetAgentId === senderAgentId,
+        );
+      if (boundToSender) targetAgentId = senderAgentId;
+    }
+    // One active follow-up per conversation and topic.
     const active = this.store
       .snapshot()
       .followups.find(
         (item) => item.chatId === chatId && item.threadId === threadId && item.status === "active",
       );
+    // Rule B: a subagent never steals back a follow-up already owned by itself.
+    if (active && senderAgentId !== "" && active.targetAgentId === senderAgentId) {
+      return { created: false, reason: "已有活跃跟进", id: active.id };
+    }
+    // Rule C: automatic fallback must not override an explicitly assigned owner.
+    if (
+      active &&
+      active.targetAgentId !== targetAgentId &&
+      isExplicitTargetSource(active.targetSource)
+    ) {
+      this.log(
+        `不抢占显式跟进：${chatId} 当前归属 ${active.targetAgentId || "(空)"}（来源 ${active.targetSource}），本次自动跟进目标 ${targetAgentId}`,
+      );
+      return { created: false, reason: "已有显式跟进，自动跟进不抢占归属", id: active.id };
+    }
+    // Rule D: same target keeps it; a different one takes over only when the
+    // existing active record is itself an automatic fallback. The old record
+    // is closed through `watch` and kept in the history.
     const takeover = active && active.targetAgentId !== targetAgentId ? active : undefined;
     if (takeover) {
       this.log(`接管控件：${chatId} 从 ${takeover.targetAgentId || "(空)"} 转到 ${targetAgentId}`);

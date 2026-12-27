@@ -310,6 +310,69 @@ export function pruneSeenMessageIds(ids: readonly string[], limit = SEEN_MESSAGE
   return unique.slice(Math.max(0, unique.length - limit));
 }
 
+export interface PruneFollowupsOptions {
+  coldAfterMs?: number;
+  retentionMs?: number;
+  maxClosed?: number;
+}
+
+const FOLLOWUP_COLD_AFTER_MS = 24 * 60 * 60 * 1000;
+const FOLLOWUP_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const FOLLOWUP_MAX_CLOSED = 200;
+
+function followupEndedAt(item: FeishuFollowup): number {
+  for (const candidate of [item.closedAt, item.updatedAt, item.createdAt]) {
+    if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0) {
+      return candidate;
+    }
+  }
+  // No usable timestamp means the oldest possible history (never pressure a
+  // recent record, only the maxClosed cap can trim it).
+  return 0;
+}
+
+/**
+ * Bounds historical follow-ups: active records are always kept untouched;
+ * ended records past retention are removed, warm/cold ended records lose their
+ * large id arrays, and only the newest maxClosed ended records survive.
+ */
+export function pruneFollowups(
+  followups: readonly FeishuFollowup[],
+  now: number,
+  options: PruneFollowupsOptions = {},
+): FeishuFollowup[] {
+  const coldAfterMs = options.coldAfterMs ?? FOLLOWUP_COLD_AFTER_MS;
+  const retentionMs = options.retentionMs ?? FOLLOWUP_RETENTION_MS;
+  const maxClosed = Math.max(0, Math.floor(options.maxClosed ?? FOLLOWUP_MAX_CLOSED));
+
+  const ended: Array<{ index: number; endedAt: number }> = [];
+  const staged: Array<FeishuFollowup | null> = followups.map((item, index) => {
+    if (item.status === "active") return item;
+    const endedAt = followupEndedAt(item);
+    if (now > 0 && endedAt > 0 && now - endedAt > retentionMs) return null;
+    ended.push({ index, endedAt });
+    if (now > 0 && endedAt > 0 && now - endedAt > coldAfterMs) {
+      return { ...item, baselineMessageIds: [], seenMessageIds: [] };
+    }
+    return item;
+  });
+
+  let keepClosed = new Set<number>();
+  if (ended.length <= maxClosed) {
+    keepClosed = new Set(ended.map((entry) => entry.index));
+  } else {
+    const newest = [...ended]
+      .sort((left, right) => right.endedAt - left.endedAt || left.index - right.index)
+      .slice(0, maxClosed);
+    keepClosed = new Set(newest.map((entry) => entry.index));
+  }
+
+  return staged.filter((item, index): item is FeishuFollowup => {
+    if (item === null) return false;
+    return item.status === "active" || keepClosed.has(index);
+  });
+}
+
 export class FeishuStore {
   private data: StoredState = createEmptyState();
   private loaded = false;
@@ -362,7 +425,9 @@ export class FeishuStore {
     await this.load();
     const draft = structuredClone(this.data);
     mutator(draft);
-    draft.meta.updatedAt = this.now();
+    const now = this.now();
+    draft.followups = pruneFollowups(draft.followups, now);
+    draft.meta.updatedAt = now;
     this.data = coerceState(draft);
     await this.persist();
     return this.snapshot();

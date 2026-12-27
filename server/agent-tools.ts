@@ -27,6 +27,7 @@ export const FEISHU_SYSTEM_PROMPT = [
   "消息发出后立刻生效且对话可见，长任务轮次里也能当场被对方回复唤醒。",
   "插件在本轮结束后的自动跟进（默认覆盖私聊、话题群与普通群，除非用户在设置页关闭「普通群外发后也自动跟进」）作为防漏兜底：它可能在你发出消息几分钟之后才补建，因此本轮中途用 list_feishu_followups 查不到属于正常，不要因此断定插件坏了。",
   "自动跟进只在本轮结束时补建；同一会话若已有别的会话的活跃跟进，会转给最新发消息的会话，所以不必自己抢。子 Agent 代发消息时自动跟进自动归属父级主控会话，与 watch_feishu_followup 默认 wakeParent 行为一致。",
+  "专职监听子 Agent 可传 wakeParent: false，或在创建时设置 labels: { \"feishu.watch-owner\": \"self\" }，监听权会锁定在子 Agent 自己身上，不会在回复后被自动跟进抢回主控；如需主控收回，显式调用 watch_feishu_followup 即可。",
   "跟进只通过官方 lark-cli 的只读命令监听消息；当用户把飞书消息派发给你接管或授权回复时，可直接通过 lark-cli 回复对方，但务必在回复开头注明 AI 分身身份（如「我是某某的 AI 分身」），并在本会话汇报已发内容。",
   "用户问起飞书跟进或收件箱时，用 list_feishu_followups 和 list_feishu_inbox 读取，不要猜测内容。",
   "飞书 API 额度纪律：调用 lark-cli 读取消息（+chat-messages-list / +threads-messages-list / +messages-search）时务必带上 --no-reactions 并合理限制 --page-size（如 10～20），禁止在对话内循环轮询飞书；纯单向通知向群推送时，优先使用群自定义机器人 Webhook（不计入企业月度 API 额度）。",
@@ -70,7 +71,10 @@ function followupLine(followup: FeishuFollowup): string {
   const thread = followup.threadId ? `（话题 ${followup.threadId}）` : "";
   const replies = followup.replyCount > 0 ? `，已收到 ${followup.replyCount} 条回复` : "";
   const auto = followup.targetSource === "auto-send" ? " · 自动跟进" : "";
-  return `${followup.label} · ${where}${thread} · ${followup.status}${auto}${replies} · id ${followup.id}`;
+  const source = followup.targetSource.trim();
+  const owner = followup.targetAgentId.trim() || "(空)";
+  const sourceLabel = source !== "" ? `（${source}）` : "";
+  return `${followup.label} · ${where}${thread} · ${followup.status}${auto}${replies} · 归属 ${owner}${sourceLabel} · id ${followup.id}`;
 }
 
 export function buildFollowupTools(binding: ToolBinding) {
@@ -193,6 +197,7 @@ export function buildFollowupTools(binding: ToolBinding) {
             status: item.status,
             replyCount: item.replyCount,
             targetAgentId: item.targetAgentId,
+            targetSource: item.targetSource,
             createdAt: item.createdAt,
             lastReplyAt: item.lastReplyAt,
           })),

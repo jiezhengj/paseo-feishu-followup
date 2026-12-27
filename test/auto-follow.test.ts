@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
 import type { PaseoApiLike } from "../server/agent-waker.ts";
+import { FEISHU_SYSTEM_PROMPT, buildFollowupTools } from "../server/agent-tools.ts";
 import { selectNewReplies } from "../server/followup-engine.ts";
 import type { LarkClient } from "../server/lark-client.ts";
 import { FeishuFollowupService, decideAutoFollow } from "../server/service.ts";
@@ -401,4 +402,177 @@ test("closing the owning session releases its follow-ups", async () => {
   } finally {
     await cleanup();
   }
+});
+
+test("autoWatch rule A keeps a group bound to the sending subagent on that subagent", async () => {
+  const { service, cleanup } = await buildService(fakeClient({ chatMode: "group" }));
+  try {
+    await service.store.update((draft) => {
+      draft.groupBindings.push({
+        id: "binding_sub",
+        chatId: "oc_chat",
+        chatName: "子 Agent 群",
+        targetAgentId: "agent_sub",
+        enabled: true,
+        triggerOnMention: true,
+        triggerOnAllMessages: false,
+        replyMode: "draft_only",
+        createdAt: NOW - 1000,
+        updatedAt: NOW - 1000,
+        lastTriggeredAt: null,
+        triggerCount: 0,
+      });
+    });
+    const result = await service.autoWatch(
+      autoInput({
+        chatId: "oc_chat",
+        targetAgentId: "agent_parent",
+        senderAgentId: "agent_sub",
+        autoFollowGroupChat: true,
+      }),
+    );
+    assert.equal(result.created, true);
+    const created = service.store.snapshot().followups.find((item) => item.id === result.id);
+    assert.equal(created?.targetAgentId, "agent_sub");
+    assert.equal(created?.targetSource, "auto-send");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("autoWatch rule B never takes an active follow-up away from the sending subagent", async () => {
+  const { service, cleanup } = await buildService(fakeClient({ chatMode: "p2p" }));
+  try {
+    await service.store.update((draft) => {
+      draft.followups.push(
+        followup({
+          id: "f_sub_owned",
+          chatId: "oc_chat",
+          threadId: "",
+          status: "active",
+          targetAgentId: "agent_sub",
+          targetSource: "explicit",
+        }),
+      );
+    });
+    const result = await service.autoWatch(
+      autoInput({ targetAgentId: "agent_parent", senderAgentId: "agent_sub" }),
+    );
+    assert.equal(result.created, false);
+    assert.equal(result.reason, "已有活跃跟进");
+    assert.equal(result.id, "f_sub_owned");
+    const followups = service.store.snapshot().followups;
+    assert.equal(followups.length, 1);
+    assert.equal(followups[0]?.status, "active");
+    assert.equal(followups[0]?.targetAgentId, "agent_sub");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("autoWatch rule C does not preempt an explicitly assigned owner", async () => {
+  const logs: string[] = [];
+  const { dir, cleanup } = await tempDir();
+  try {
+    const service = new FeishuFollowupService({
+      stateFile: join(dir, "state.json"),
+      spawnFn: stubSpawn(),
+      getSettings: async () => settings(),
+      getPaseo: () => noopPaseo(),
+      createClient: () => fakeClient({ chatMode: "p2p" }),
+      log: (message) => logs.push(message),
+      now: () => NOW,
+    });
+    await service.load();
+    await service.store.update((draft) => {
+      draft.meta.myOpenId = "ou_me";
+      draft.followups.push(
+        followup({
+          id: "f_explicit_owner",
+          chatId: "oc_chat",
+          threadId: "",
+          status: "active",
+          targetAgentId: "agent_owner",
+          targetSource: "caller",
+        }),
+      );
+    });
+    const result = await service.autoWatch(
+      autoInput({ targetAgentId: "agent_other", senderAgentId: "agent_sender" }),
+    );
+    assert.equal(result.created, false);
+    assert.equal(result.reason, "已有显式跟进，自动跟进不抢占归属");
+    assert.equal(result.id, "f_explicit_owner");
+    const followups = service.store.snapshot().followups;
+    assert.equal(followups.length, 1);
+    assert.equal(followups[0]?.status, "active");
+    assert.equal(followups[0]?.targetAgentId, "agent_owner");
+    assert.ok(logs.some((line) => line.includes("不抢占显式跟进")));
+  } finally {
+    await cleanup();
+  }
+});
+
+test("autoWatch rule D still allows takeover of a previous automatic fallback", async () => {
+  const { service, cleanup } = await buildService(fakeClient({ chatMode: "p2p" }));
+  try {
+    await service.store.update((draft) => {
+      draft.followups.push(
+        followup({
+          id: "f_auto_old",
+          chatId: "oc_chat",
+          threadId: "",
+          status: "active",
+          targetAgentId: "agent_a",
+          targetSource: "auto-send",
+        }),
+      );
+    });
+    const result = await service.autoWatch(
+      autoInput({ targetAgentId: "agent_b", senderAgentId: "agent_b" }),
+    );
+    assert.equal(result.created, true);
+    assert.equal(result.reason, "已从其他会话接管跟进");
+    const followups = service.store.snapshot().followups;
+    assert.equal(followups.find((item) => item.id === "f_auto_old")?.status, "closed");
+    assert.equal(
+      followups.find((item) => item.id === result.id)?.targetAgentId,
+      "agent_b",
+    );
+  } finally {
+    await cleanup();
+  }
+});
+
+test("prompt and list output expose dedicated watch ownership and target source", async () => {
+  assert.match(FEISHU_SYSTEM_PROMPT, /feishu\.watch-owner/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /wakeParent: false/);
+  assert.match(FEISHU_SYSTEM_PROMPT, /监听权会锁定在子 Agent 自己身上/);
+
+  const fakeService = {
+    listFollowups: async () => [
+      followup({
+        id: "f_owner",
+        label: "客户群",
+        chatName: "客户群",
+        targetAgentId: "agent_owner",
+        targetSource: "caller",
+      }),
+    ],
+  } as unknown as FeishuFollowupService;
+  const tools = buildFollowupTools({
+    service: fakeService,
+    callerAgentId: "agent_caller",
+    labels: null,
+    parentAgentId: null,
+  });
+  const listTool = tools.find((tool) => tool.name === "list_feishu_followups");
+  assert.ok(listTool);
+  const result = await listTool.execute({}, {} as never);
+  assert.match(result.text ?? "", /归属 agent_owner（caller）/);
+  const structured = result.structuredContent as {
+    followups: Array<{ targetAgentId: string; targetSource: string }>;
+  };
+  assert.equal(structured.followups[0]?.targetAgentId, "agent_owner");
+  assert.equal(structured.followups[0]?.targetSource, "caller");
 });
