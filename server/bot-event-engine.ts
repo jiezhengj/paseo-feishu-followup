@@ -4,6 +4,7 @@ import type { BotEventState, InboxItem, RawLarkMessage } from "../shared/types.t
 import {
   buildReplyWakeText,
   selectNewReplies,
+  selectSilentlyIgnoredReplies,
   sortMessagesChronologically,
 } from "./followup-engine.ts";
 import {
@@ -15,6 +16,11 @@ import {
   toInboxItem,
 } from "./inbox-engine.ts";
 import { normalizeChatKind } from "./lark-client.ts";
+import {
+  isConversationalMessage,
+  isIgnoredSender,
+  parseIgnoredSenderIds,
+} from "./message-filter.ts";
 import { resolveLarkInvocation } from "./lark-command.ts";
 import { isQuietHours } from "./quiet-hours.ts";
 import { pruneMutedChats, type FeishuStore } from "./store.ts";
@@ -50,7 +56,9 @@ export function parseBotMessageEvent(line: string, myOpenId: string): RawLarkMes
   const chatId = readString(parsed, "chat_id");
   if (!messageId || !chatId) return null;
 
-  const senderType = readString(parsed, "sender_type") || "user";
+  // Keep a missing sender_type as "" instead of guessing "user": system
+  // placeholder events carry an empty sender object and must not look human.
+  const senderType = readString(parsed, "sender_type");
   const senderId = readString(parsed, "sender_id");
   const chatType = normalizeChatKind(readString(parsed, "chat_type"), "group");
   const own = myOpenId.trim();
@@ -76,12 +84,12 @@ export function parseBotMessageEvent(line: string, myOpenId: string): RawLarkMes
     senderId,
     senderName: readString(parsed, "sender_name"),
     senderType,
-    isBot: senderType.toLowerCase() !== "user",
+    isBot: senderType !== "" && senderType.toLowerCase() !== "user",
     content: readString(parsed, "content"),
     msgType: readString(parsed, "message_type", "msg_type"),
     createTime: readString(parsed, "create_time", "timestamp"),
     threadId: readString(parsed, "thread_id"),
-    deleted: false,
+    deleted: parsed.deleted === true || parsed.recalled === true,
     appLink: readString(parsed, "message_app_link", "app_link"),
     mentionedMe,
   };
@@ -353,6 +361,16 @@ export class BotEventEngine {
       lastEventAt: now,
     });
 
+    const settings = await this.deps.getSettings();
+    const ignoredSenderIds = parseIgnoredSenderIds(settings.ignoredSenderIds);
+
+    // Unified first gate: non-conversational/system events and explicitly
+    // ignored senders never reach follow-ups, bindings or the inbox.
+    if (!isConversationalMessage(message) || isIgnoredSender(message, ignoredSenderIds)) {
+      await this.recordSilentSeen(message.messageId);
+      return false;
+    }
+
     if (message.chatType !== "group") return false;
     if (isBotMessage(message)) return false;
     const myOpenId = state.meta.myOpenId.trim();
@@ -378,7 +396,7 @@ export class BotEventEngine {
       const seen = pending
         ? { ...followup, seenMessageIds: [...followup.seenMessageIds, ...pending.ids] }
         : followup;
-      const replies = selectNewReplies([message], seen, myOpenId);
+      const replies = selectNewReplies([message], seen, myOpenId, ignoredSenderIds);
       if (replies.length === 0) continue;
       deliveredAny = true;
       if (this.coalesceDelayMs() <= 0) {
@@ -396,7 +414,6 @@ export class BotEventEngine {
       ...state.seenMessageIds,
     ]);
 
-    const settings = await this.deps.getSettings();
     const binding = muted
       ? undefined
       : state.groupBindings.find(
@@ -461,6 +478,7 @@ export class BotEventEngine {
       knownIds: known,
       consumedByFollowups: consumed,
       mutedChatIds: new Set(mutedChats.map((entry) => entry.chatId)),
+      ignoredSenderIds,
     });
     if (candidates.length === 0) return deliveredAny;
 
@@ -478,6 +496,14 @@ export class BotEventEngine {
     return true;
   }
 
+  /** Marks a filtered event as seen without adding an inbox card or counting a reply. */
+  private async recordSilentSeen(messageId: string): Promise<void> {
+    if (messageId === "") return;
+    await this.deps.store.update((draft) => {
+      draft.seenMessageIds = [...new Set([...draft.seenMessageIds, messageId])].slice(-3000);
+    });
+  }
+
   private async deliverFollowupBatch(
     followupId: string,
     messages: readonly RawLarkMessage[],
@@ -488,8 +514,26 @@ export class BotEventEngine {
     const followup = snapshot.followups.find((entry) => entry.id === followupId);
     if (!followup || followup.status !== "active") return;
     const myOpenId = fallbackOpenId || snapshot.meta.myOpenId.trim();
+    const settings = await this.deps.getSettings();
+    const ignoredSenderIds = parseIgnoredSenderIds(settings.ignoredSenderIds);
     const ordered = sortMessagesChronologically(messages);
-    const replies = selectNewReplies(ordered, followup, myOpenId);
+    const silentIds = selectSilentlyIgnoredReplies(
+      ordered,
+      followup,
+      myOpenId,
+      ignoredSenderIds,
+    ).map((message) => message.messageId);
+    const replies = selectNewReplies(ordered, followup, myOpenId, ignoredSenderIds);
+    if (silentIds.length > 0) {
+      await this.deps.store.update((draft) => {
+        const target = draft.followups.find((entry) => entry.id === followupId);
+        if (target) {
+          target.seenMessageIds = [...new Set([...target.seenMessageIds, ...silentIds])].slice(
+            -200,
+          );
+        }
+      });
+    }
     if (replies.length === 0) return;
     const now = this.now();
     try {
@@ -539,7 +583,7 @@ export class BotEventEngine {
         senderType: "user",
         isBot: false,
         content: item.content,
-        msgType: "text",
+        msgType: item.msgType || "text",
         createTime: item.createTime,
         threadId: item.threadId,
         deleted: false,

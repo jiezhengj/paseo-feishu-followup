@@ -77,6 +77,8 @@ export interface InboxItem {
   status: InboxStatus;
   isMention: boolean;
   appLink: string;
+  /** Feishu message type (text, image, file, interactive, ...), absent on old stored items. */
+  msgType?: string;
   dispatchedAt: number | null;
   dispatchedAgentId: string;
   triagedAt: number | null;

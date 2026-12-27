@@ -89,6 +89,7 @@ interface FormDraft {
   inboxIncludeGroupMessages: boolean;
   inboxGroupAllowlist: string;
   inboxFilterBots: boolean;
+  ignoredSenderIds: string;
   inboxRetentionDays: string;
   inboxAutoTriageEnabled: boolean;
   inboxAutoTriageTargetAgentId: string;
@@ -127,6 +128,7 @@ const toDraft = (v: FeishuSettingsValues): FormDraft => ({
   inboxIncludeGroupMessages: v.inboxIncludeGroupMessages,
   inboxGroupAllowlist: v.inboxGroupAllowlist,
   inboxFilterBots: v.inboxFilterBots,
+  ignoredSenderIds: v.ignoredSenderIds,
   inboxRetentionDays: String(v.inboxRetentionDays),
   inboxAutoTriageEnabled: v.inboxAutoTriageEnabled,
   inboxAutoTriageTargetAgentId: v.inboxAutoTriageTargetAgentId,
@@ -171,6 +173,7 @@ function buildValues(d: FormDraft, fb: FeishuSettingsValues): FeishuSettingsValu
     inboxIncludeGroupMessages: d.inboxIncludeGroupMessages,
     inboxGroupAllowlist: d.inboxGroupAllowlist.trim(),
     inboxFilterBots: d.inboxFilterBots,
+    ignoredSenderIds: d.ignoredSenderIds.trim(),
     inboxRetentionDays: parseIntBound(d.inboxRetentionDays, fb.inboxRetentionDays, LIMITS.inboxRetentionDays),
     inboxAutoTriageEnabled: d.inboxAutoTriageEnabled,
     inboxAutoTriageTargetAgentId: d.inboxAutoTriageTargetAgentId.trim(),
@@ -689,6 +692,10 @@ function Form({
                 />
                 <Hairline theme={theme} />
                 <SettingsSwitch label="过滤机器人消息" hint="忽略机器人或应用账号发出的通知" value={draft.inboxFilterBots} onValueChange={(v) => updateImmediate({ inboxFilterBots: v })} />
+                <Hairline theme={theme} />
+                <View style={{ paddingHorizontal: 14, paddingVertical: 12 }}>
+                  <LabeledInput theme={theme} label="忽略的发送者（open_id）" value={draft.ignoredSenderIds} onChangeText={(v) => updateDebounced({ ignoredSenderIds: v })} onBlur={() => flushSave()} placeholder="逗号、分号或换行分隔 open_id；留空不启用" />
+                </View>
                 <Hairline theme={theme} />
                 <View style={{ paddingHorizontal: 14, paddingVertical: 12 }}>
                   <LabeledInput theme={theme} label="群消息白名单（可选）" value={draft.inboxGroupAllowlist} onChangeText={(v) => updateDebounced({ inboxGroupAllowlist: v })} onBlur={() => flushSave()} placeholder="逗号或换行分隔群名关键词 / chat_id；留空收集全部群" />

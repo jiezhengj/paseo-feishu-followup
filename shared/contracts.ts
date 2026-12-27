@@ -39,6 +39,7 @@ export const inboxItemSchema = z.object({
   status: inboxStatusSchema,
   isMention: z.boolean(),
   appLink: z.string(),
+  msgType: z.string().optional(),
   dispatchedAt: z.number().nullable(),
   dispatchedAgentId: z.string(),
   triagedAt: z.number().nullable(),

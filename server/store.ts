@@ -132,6 +132,9 @@ function coerceInboxItem(value: unknown): InboxItem | null {
     status: oneOf(value.status, INBOX_STATUSES, "new"),
     isMention: value.isMention === true,
     appLink: stringOf(value.appLink),
+    ...(typeof value.msgType === "string" && value.msgType.trim() !== ""
+      ? { msgType: value.msgType.trim() }
+      : {}),
     dispatchedAt: nullableNumber(value.dispatchedAt),
     dispatchedAgentId: stringOf(value.dispatchedAgentId),
     triagedAt: nullableNumber(value.triagedAt),

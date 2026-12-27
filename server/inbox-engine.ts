@@ -1,6 +1,7 @@
 import type { FeishuSettingsValues } from "../shared/settings.ts";
 import type { ChatCacheEntry, GroupBinding, InboxItem, RawLarkMessage } from "../shared/types.ts";
 import { isQuotaExceededError, type LarkClient, type SearchMessagesInput } from "./lark-client.ts";
+import { isConversationalMessage, isIgnoredSender, parseIgnoredSenderIds } from "./message-filter.ts";
 import { isQuietHours } from "./quiet-hours.ts";
 import { pruneMutedChats } from "./store.ts";
 import type { FeishuStore } from "./store.ts";
@@ -85,6 +86,7 @@ export function toInboxItem(message: RawLarkMessage, now: number): InboxItem {
     content: message.content,
     createTime: message.createTime,
     appLink: message.appLink ?? "",
+    msgType: message.msgType || undefined,
     seenAt: now,
     priority: inboxPriorityFor(message),
     status: "new",
@@ -227,6 +229,8 @@ export interface InboxCandidateOptions {
   mutedChatIds?: ReadonlySet<string>;
   /** Bound groups whose plain traffic must pass even when the global toggle is off. */
   bindingChatIds?: ReadonlySet<string>;
+  /** Sender open_ids that must never reach the inbox. */
+  ignoredSenderIds?: ReadonlySet<string>;
 }
 
 export function selectInboxCandidates(
@@ -239,7 +243,8 @@ export function selectInboxCandidates(
   const order: string[] = [];
 
   for (const message of messages) {
-    if (message.messageId === "" || message.deleted) continue;
+    if (message.messageId === "") continue;
+    if (!isConversationalMessage(message)) continue;
     if (seen.has(message.messageId)) {
       // The same message can arrive from both the mention and the plain group
       // search. Keep the higher tier instead of downgrading or duplicating it.
@@ -258,6 +263,7 @@ export function selectInboxCandidates(
     if (options.consumedByFollowups.has(message.messageId)) continue;
     if (options.extraIds?.has(message.messageId)) continue;
     if (myOpenId !== "" && message.senderId === myOpenId) continue;
+    if (isIgnoredSender(message, options.ignoredSenderIds ?? EMPTY_SENDER_IDS)) continue;
     if (options.filterBots && isBotMessage(message)) continue;
 
     if (message.chatType === "p2p") {
@@ -275,6 +281,37 @@ export function selectInboxCandidates(
   }
 
   return order.map((id) => chosen.get(id)).filter((message): message is RawLarkMessage => !!message);
+}
+
+const EMPTY_SENDER_IDS: ReadonlySet<string> = new Set();
+
+/**
+ * Ids of fetched messages that were rejected by the unified conversation
+ * filter (non-conversational type, system placeholder, ignored sender). They
+ * are recorded as silently seen so later overlapping polls do not refetch them,
+ * without ever surfacing as inbox items or wake-ups.
+ */
+export function selectSilentInboxIgnoredIds(
+  messages: readonly RawLarkMessage[],
+  options: InboxCandidateOptions,
+): string[] {
+  const myOpenId = options.myOpenId.trim();
+  const ignoredIds = new Set<string>();
+  for (const message of messages) {
+    if (message.messageId === "") continue;
+    if (myOpenId !== "" && message.senderId === myOpenId) continue;
+    if (options.knownIds.has(message.messageId)) continue;
+    if (options.consumedByFollowups.has(message.messageId)) continue;
+    if (options.extraIds?.has(message.messageId)) continue;
+    if (options.mutedChatIds?.has(message.chatId)) continue;
+    if (
+      !isConversationalMessage(message) ||
+      isIgnoredSender(message, options.ignoredSenderIds ?? EMPTY_SENDER_IDS)
+    ) {
+      ignoredIds.add(message.messageId);
+    }
+  }
+  return [...ignoredIds];
 }
 
 export interface InboxPollPlan {
@@ -377,6 +414,12 @@ export class InboxEngine {
   private startupPending = true;
   private lastActivityAt = 0;
   private quotaBackoffUntil = 0;
+  /**
+   * Ids rejected by the unified conversation/sender filter, kept in memory for
+   * this process so overlapping polls skip re-fetching them. Persisted copies
+   * live in the store's seenMessageIds.
+   */
+  private readonly silentlyFilteredIds = new Set<string>();
 
   private readonly deps: InboxEngineDeps;
 
@@ -520,6 +563,7 @@ export class InboxEngine {
           : Math.max(cursor - overlap, now - 7 * 24 * 60 * 60 * 1000);
 
       const knownIds = new Set(state.inboxItems.map((item) => item.messageId));
+      const fetchKnownIds = new Set([...knownIds, ...this.silentlyFilteredIds]);
       const consumed = new Set<string>();
       for (const followup of activeFollowups) {
         for (const id of followup.baselineMessageIds) consumed.add(id);
@@ -531,7 +575,7 @@ export class InboxEngine {
         since,
         now,
         excludeBotSender: settings.inboxFilterBots,
-        knownIds,
+        knownIds: fetchKnownIds,
         consumed,
         chatCache: state.chatCache,
       });
@@ -541,7 +585,8 @@ export class InboxEngine {
         return;
       }
 
-      const candidates = selectInboxCandidates(found, {
+      const ignoredSenderIds = parseIgnoredSenderIds(settings.ignoredSenderIds);
+      const candidateOptions: InboxCandidateOptions = {
         myOpenId,
         includeP2p: plan.includeP2p,
         includeMentions: plan.includeMentions,
@@ -551,19 +596,29 @@ export class InboxEngine {
         knownIds,
         consumedByFollowups: consumed,
         mutedChatIds,
-      });
+        ignoredSenderIds,
+      };
+      const candidates = selectInboxCandidates(found, candidateOptions);
+      const silentIds = selectSilentInboxIgnoredIds(found, candidateOptions);
 
-      if (candidates.length > 0) {
-        this.lastActivityAt = now;
+      if (candidates.length > 0 || silentIds.length > 0) {
+        if (candidates.length > 0) this.lastActivityAt = now;
         const fresh = candidates.map((message) => toInboxItem(message, now));
+        for (const id of silentIds) this.silentlyFilteredIds.add(id);
+        if (this.silentlyFilteredIds.size > 5000) {
+          const keep = [...this.silentlyFilteredIds].slice(-3000);
+          this.silentlyFilteredIds.clear();
+          for (const id of keep) this.silentlyFilteredIds.add(id);
+        }
+        const seenNow = [...fresh.map((item) => item.messageId), ...silentIds];
         await this.deps.store.update((draft) => {
-          draft.inboxItems = [...draft.inboxItems, ...fresh];
+          if (fresh.length > 0) draft.inboxItems = [...draft.inboxItems, ...fresh];
           draft.seenMessageIds = [
-            ...new Set([...draft.seenMessageIds, ...fresh.map((item) => item.messageId)]),
+            ...new Set([...draft.seenMessageIds, ...seenNow]),
           ].slice(-3000);
           draft.cursors.inbox = now;
         });
-        await this.maybeAutoTriage(settings, fresh);
+        if (fresh.length > 0) await this.maybeAutoTriage(settings, fresh);
       } else {
         await this.deps.store.update((draft) => {
           draft.cursors.inbox = now;

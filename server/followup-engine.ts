@@ -1,6 +1,12 @@
 import type { FeishuSettingsValues } from "../shared/settings.ts";
 import type { FeishuFollowup, RawLarkMessage } from "../shared/types.ts";
 import { isQuotaExceededError, type LarkClient } from "./lark-client.ts";
+import { isBotMessage } from "./inbox-engine.ts";
+import {
+  isConversationalMessage,
+  isIgnoredSender,
+  parseIgnoredSenderIds,
+} from "./message-filter.ts";
 import { isQuietHours } from "./quiet-hours.ts";
 import type { FeishuStore } from "./store.ts";
 
@@ -46,17 +52,48 @@ export function selectNewReplies(
   messages: readonly RawLarkMessage[],
   followup: FeishuFollowup,
   myOpenId: string,
+  ignoredSenderIds: ReadonlySet<string> = EMPTY_IGNORED_SENDERS,
 ): RawLarkMessage[] {
   const known = new Set([...followup.baselineMessageIds, ...followup.seenMessageIds]);
   const own = myOpenId.trim();
   return messages.filter((message) => {
-    if (message.deleted) return false;
-    // Follow-ups wake a session for real people only: an auto-created follow-up
-    // on a bot chat would otherwise wake itself on every bot reply.
-    if (message.isBot) return false;
     if (message.messageId === "" || known.has(message.messageId)) return false;
     if (own !== "" && message.senderId === own) return false;
-    return matchesFollowup(message, followup);
+    if (!matchesFollowup(message, followup)) return false;
+    if (!isConversationalMessage(message)) return false;
+    // Follow-ups wake a session for real people only: an auto-created follow-up
+    // on a bot chat would otherwise wake itself on every bot reply.
+    if (isBotMessage(message)) return false;
+    if (isIgnoredSender(message, ignoredSenderIds)) return false;
+    return true;
+  });
+}
+
+const EMPTY_IGNORED_SENDERS: ReadonlySet<string> = new Set();
+
+/**
+ * Messages that selectNewReplies rejected only because of the unified
+ * conversation/sender filters. Their ids are marked seen silently so the
+ * overlapping poll window does not keep re-fetching them, without counting as
+ * replies or waking the agent.
+ */
+export function selectSilentlyIgnoredReplies(
+  messages: readonly RawLarkMessage[],
+  followup: FeishuFollowup,
+  myOpenId: string,
+  ignoredSenderIds: ReadonlySet<string> = EMPTY_IGNORED_SENDERS,
+): RawLarkMessage[] {
+  const known = new Set([...followup.baselineMessageIds, ...followup.seenMessageIds]);
+  const own = myOpenId.trim();
+  return messages.filter((message) => {
+    if (message.messageId === "" || known.has(message.messageId)) return false;
+    if (own !== "" && message.senderId === own) return false;
+    if (!matchesFollowup(message, followup)) return false;
+    return (
+      !isConversationalMessage(message) ||
+      isBotMessage(message) ||
+      isIgnoredSender(message, ignoredSenderIds)
+    );
   });
 }
 
@@ -338,6 +375,7 @@ export class FollowupEngine {
 
       const client = this.deps.getClient(settings);
       const myOpenId = await this.resolveOpenId(client, settings, state.meta.myOpenId);
+      const ignoredSenderIds = parseIgnoredSenderIds(settings.ignoredSenderIds);
 
       await this.handleTimeouts(client, settings, now);
 
@@ -396,19 +434,25 @@ export class FollowupEngine {
       // Batch-probe multiple non-thread chats with 1 search call when available.
       let handledChatGroups = false;
       if (chatGroups.length >= 2 && typeof client.searchMessageIds === "function") {
-        handledChatGroups = await this.pollChatGroupsBatch(client, chatGroups, myOpenId, now);
+        handledChatGroups = await this.pollChatGroupsBatch(
+          client,
+          chatGroups,
+          myOpenId,
+          now,
+          ignoredSenderIds,
+        );
       }
 
       if (!handledChatGroups) {
         for (const group of chatGroups) {
           if (this.quotaBackoffUntil > now) break;
-          await this.pollSingleGroup(client, group, myOpenId, now);
+          await this.pollSingleGroup(client, group, myOpenId, now, ignoredSenderIds);
         }
       }
 
       for (const group of threadGroups) {
         if (this.quotaBackoffUntil > now) break;
-        await this.pollSingleGroup(client, group, myOpenId, now);
+        await this.pollSingleGroup(client, group, myOpenId, now, ignoredSenderIds);
       }
 
       await this.handleLifecycleStops(settings, now);
@@ -431,6 +475,7 @@ export class FollowupEngine {
     }>,
     myOpenId: string,
     now: number,
+    ignoredSenderIds: ReadonlySet<string>,
   ): Promise<boolean> {
     const known = new Set<string>();
     let minSince = now;
@@ -490,7 +535,7 @@ export class FollowupEngine {
     for (const group of groups) {
       const messages = byChatId.get(group.chatId) ?? [];
       if (messages.length === 0) continue;
-      await this.deliverGroupReplies(group.items, messages, myOpenId, now);
+      await this.deliverGroupReplies(group.items, messages, myOpenId, now, ignoredSenderIds);
     }
     return true;
   }
@@ -500,6 +545,7 @@ export class FollowupEngine {
     group: { key: string; chatId: string; threadId: string; items: FeishuFollowup[] },
     myOpenId: string,
     now: number,
+    ignoredSenderIds: ReadonlySet<string>,
   ): Promise<void> {
     const { key, chatId, threadId, items } = group;
     let minAnchor = now;
@@ -523,7 +569,7 @@ export class FollowupEngine {
       return;
     }
     this.lastCheckedByGroup.set(key, now);
-    await this.deliverGroupReplies(items, messages, myOpenId, now);
+    await this.deliverGroupReplies(items, messages, myOpenId, now, ignoredSenderIds);
   }
 
   private async deliverGroupReplies(
@@ -531,13 +577,23 @@ export class FollowupEngine {
     messages: readonly RawLarkMessage[],
     myOpenId: string,
     now: number,
+    ignoredSenderIds: ReadonlySet<string> = EMPTY_IGNORED_SENDERS,
   ): Promise<void> {
     for (const followup of items) {
       const latest = this.deps.store
         .snapshot()
         .followups.find((entry) => entry.id === followup.id);
       if (!latest || latest.status !== "active") continue;
-      const replies = sortMessagesChronologically(selectNewReplies(messages, latest, myOpenId));
+      const silentIds = selectSilentlyIgnoredReplies(
+        messages,
+        latest,
+        myOpenId,
+        ignoredSenderIds,
+      ).map((message) => message.messageId);
+      const replies = sortMessagesChronologically(
+        selectNewReplies(messages, latest, myOpenId, ignoredSenderIds),
+      );
+      if (silentIds.length > 0) await this.markSilentlySeen(latest.id, silentIds);
       if (replies.length === 0) continue;
       try {
         await this.deps.wake(latest.targetAgentId, buildReplyWakeText(latest, replies, now));
@@ -547,6 +603,16 @@ export class FollowupEngine {
       }
       await this.markReplies(latest.id, replies, now);
     }
+  }
+
+  /** Records filtered message ids on the follow-up without counting or waking. */
+  private async markSilentlySeen(followupId: string, ids: readonly string[]): Promise<void> {
+    await this.deps.store.update((draft) => {
+      const target = draft.followups.find((item) => item.id === followupId);
+      if (target) {
+        target.seenMessageIds = [...new Set([...target.seenMessageIds, ...ids])].slice(-200);
+      }
+    });
   }
 
   private async resolveOpenId(

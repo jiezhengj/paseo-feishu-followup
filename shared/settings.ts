@@ -36,6 +36,8 @@ export const feishuSettingsSchema = z.object({
   inboxIncludeGroupMessages: z.boolean().default(false),
   inboxGroupAllowlist: z.string().default(""),
   inboxFilterBots: z.boolean().default(true),
+  // 额外忽略的发送者 open_id 列表（逗号/分号/换行/空白分隔）
+  ignoredSenderIds: z.string().default(""),
   inboxRetentionDays: z.number().int().min(1).max(90).default(7),
   inboxAutoTriageEnabled: z.boolean().default(false),
   inboxAutoTriageTargetAgentId: z.string().default(""),
