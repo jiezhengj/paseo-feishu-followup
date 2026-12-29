@@ -15,7 +15,8 @@ import {
   selectInboxCandidates,
   toInboxItem,
 } from "./inbox-engine.ts";
-import { normalizeChatKind } from "./lark-client.ts";
+import { normalizeChatKind, parseMessagePosition } from "./lark-client.ts";
+export { parseMessagePosition } from "./lark-client.ts";
 import {
   isConversationalMessage,
   isIgnoredSender,
@@ -61,6 +62,8 @@ export function parseBotMessageEvent(line: string, myOpenId: string): RawLarkMes
   const senderType = readString(parsed, "sender_type");
   const senderId = readString(parsed, "sender_id");
   const chatType = normalizeChatKind(readString(parsed, "chat_type"), "group");
+  const appLink = readString(parsed, "message_app_link", "app_link");
+  const position = parseMessagePosition(parsed, appLink);
   const own = myOpenId.trim();
 
   let mentionedMe = false;
@@ -90,7 +93,8 @@ export function parseBotMessageEvent(line: string, myOpenId: string): RawLarkMes
     createTime: readString(parsed, "create_time", "timestamp"),
     threadId: readString(parsed, "thread_id"),
     deleted: parsed.deleted === true || parsed.recalled === true,
-    appLink: readString(parsed, "message_app_link", "app_link"),
+    appLink,
+    ...(position !== undefined ? { position } : {}),
     mentionedMe,
   };
 }
@@ -588,6 +592,7 @@ export class BotEventEngine {
         threadId: item.threadId,
         deleted: false,
         appLink: item.appLink,
+        ...(item.position !== undefined ? { position: item.position } : {}),
       })),
     ).map((message) => fresh.find((item) => item.messageId === message.messageId) ?? fresh[0]);
     try {

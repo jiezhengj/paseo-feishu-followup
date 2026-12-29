@@ -135,6 +135,11 @@ function coerceInboxItem(value: unknown): InboxItem | null {
     ...(typeof value.msgType === "string" && value.msgType.trim() !== ""
       ? { msgType: value.msgType.trim() }
       : {}),
+    ...(typeof value.position === "number" &&
+    Number.isSafeInteger(value.position) &&
+    value.position >= 0
+      ? { position: value.position }
+      : {}),
     dispatchedAt: nullableNumber(value.dispatchedAt),
     dispatchedAgentId: stringOf(value.dispatchedAgentId),
     triagedAt: nullableNumber(value.triagedAt),

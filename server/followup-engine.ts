@@ -170,8 +170,28 @@ export function sortMessagesChronologically(
       message,
       index,
       time: parseLarkTimestamp(message.createTime),
+      position:
+        typeof message.position === "number" &&
+        Number.isFinite(message.position) &&
+        message.position >= 0
+          ? message.position
+          : undefined,
     }))
-    .sort((left, right) => left.time - right.time || left.index - right.index)
+    .sort((left, right) => {
+      if (
+        left.message.chatId !== "" &&
+        left.message.chatId === right.message.chatId &&
+        left.position !== undefined &&
+        right.position !== undefined
+      ) {
+        return left.position - right.position;
+      }
+      if (left.time !== right.time) return left.time - right.time;
+      if (left.position !== undefined && right.position !== undefined) {
+        return left.position - right.position;
+      }
+      return left.index - right.index;
+    })
     .map((entry) => entry.message);
 }
 

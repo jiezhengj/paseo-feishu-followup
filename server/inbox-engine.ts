@@ -87,6 +87,7 @@ export function toInboxItem(message: RawLarkMessage, now: number): InboxItem {
     createTime: message.createTime,
     appLink: message.appLink ?? "",
     msgType: message.msgType || undefined,
+    ...(message.position !== undefined ? { position: message.position } : {}),
     seenAt: now,
     priority: inboxPriorityFor(message),
     status: "new",
@@ -135,10 +136,40 @@ function inboxItemTime(item: InboxItem): number {
   return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
 }
 
-function sortInboxItemsChronologically(items: readonly InboxItem[]): InboxItem[] {
+function validInboxPosition(item: InboxItem): number | undefined {
+  return typeof item.position === "number" && Number.isFinite(item.position) && item.position >= 0
+    ? item.position
+    : undefined;
+}
+
+/**
+ * Orders inbox items oldest-first. Inside one chat the monotonic Feishu
+ * `position` breaks same-minute timestamp ties; otherwise timestamps then
+ * original input order decide.
+ */
+export function sortInboxItemsChronologically(items: readonly InboxItem[]): InboxItem[] {
   return items
-    .map((item, index) => ({ item, index, time: inboxItemTime(item) }))
-    .sort((left, right) => left.time - right.time || left.index - right.index)
+    .map((item, index) => ({
+      item,
+      index,
+      time: inboxItemTime(item),
+      position: validInboxPosition(item),
+    }))
+    .sort((left, right) => {
+      if (
+        left.item.chatId !== "" &&
+        left.item.chatId === right.item.chatId &&
+        left.position !== undefined &&
+        right.position !== undefined
+      ) {
+        return left.position - right.position;
+      }
+      if (left.time !== right.time) return left.time - right.time;
+      if (left.position !== undefined && right.position !== undefined) {
+        return left.position - right.position;
+      }
+      return left.index - right.index;
+    })
     .map((entry) => entry.item);
 }
 

@@ -322,6 +322,44 @@ export function normalizeChatKind(raw: string | undefined, fallback: ChatKind = 
   return fallback;
 }
 
+function parsePositionValue(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) return undefined;
+    const numeric = Number(trimmed);
+    return Number.isSafeInteger(numeric) ? numeric : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Extracts the per-chat monotonic message position from a raw message payload,
+ * falling back to the `position` query parameter of the app link.
+ */
+export function parseMessagePosition(raw: unknown, appLink: string): number | undefined {
+  if (isRecord(raw)) {
+    for (const key of ["message_position", "messagePosition", "position"]) {
+      const parsed = parsePositionValue(raw[key]);
+      if (parsed !== undefined) return parsed;
+    }
+  }
+  const link = appLink.trim();
+  if (!link) return undefined;
+  try {
+    const parsed = parsePositionValue(new URL(link, "https://feishu.invalid").searchParams.get("position"));
+    if (parsed !== undefined) return parsed;
+  } catch {
+    // Fall through to the query-string scan for malformed links.
+  }
+  const match = /[?&#]position=(\d+)(?:[&#]|$)/.exec(link);
+  if (!match) return undefined;
+  const numeric = Number(match[1]);
+  return Number.isSafeInteger(numeric) ? numeric : undefined;
+}
+
 export function normalizeMessage(raw: unknown, chatTypeHint: ChatKind = "unknown"): RawLarkMessage | null {
   if (!isRecord(raw)) return null;
   const messageId = readString(raw, "message_id", "messageId", "id");
@@ -332,6 +370,8 @@ export function normalizeMessage(raw: unknown, chatTypeHint: ChatKind = "unknown
   const chatId = readString(raw, "chat_id", "chatId");
   const threadId = readString(raw, "thread_id", "threadId");
   const chatType = normalizeChatKind(readString(raw, "chat_type", "chatType"), chatTypeHint);
+  const appLink = readString(raw, "message_app_link", "app_link", "appLink");
+  const position = parseMessagePosition(raw, appLink);
 
   return {
     messageId,
@@ -347,7 +387,8 @@ export function normalizeMessage(raw: unknown, chatTypeHint: ChatKind = "unknown
     createTime: readString(raw, "create_time", "createTime"),
     threadId,
     deleted: raw.deleted === true,
-    appLink: readString(raw, "message_app_link", "app_link", "appLink"),
+    appLink,
+    ...(position !== undefined ? { position } : {}),
   };
 }
 

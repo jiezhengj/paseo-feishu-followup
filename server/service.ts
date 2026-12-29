@@ -25,7 +25,11 @@ import { createAgentInWorkspace, createAgentWaker, type AgentWaker, type PaseoAp
 import { recordApiMetrics, rollApiMetricsDay } from "./api-metrics.ts";
 import { BotEventEngine } from "./bot-event-engine.ts";
 import { FollowupEngine } from "./followup-engine.ts";
-import { InboxEngine, buildTriagePrompt } from "./inbox-engine.ts";
+import {
+  InboxEngine,
+  buildTriagePrompt,
+  sortInboxItemsChronologically,
+} from "./inbox-engine.ts";
 import {
   createLarkClient,
   LarkCliError,
@@ -51,7 +55,8 @@ export function compareInboxItems(left: InboxItem, right: InboxItem): number {
 }
 
 export function buildDispatchPrompt(items: readonly InboxItem[], ownerName = ""): string {
-  const lines = items.slice(0, 20).map((item, index) => {
+  const ordered = sortInboxItemsChronologically(items);
+  const lines = ordered.slice(0, 20).map((item, index) => {
     const sender = item.senderName || item.senderId || "未知成员";
     const where = item.chatName || (item.chatType === "p2p" ? "私聊" : "群聊");
     const trimmed = item.content.trim();

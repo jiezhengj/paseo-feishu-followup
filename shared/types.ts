@@ -23,6 +23,8 @@ export interface RawLarkMessage {
   threadId: string;
   deleted: boolean;
   appLink: string;
+  /** Per-chat monotonic message sequence, used to order messages within the same minute. */
+  position?: number;
   /**
    * Set by the inbox engine: `true` for a group message returned by an at-me
    * search, `false` for plain group traffic. Absent means "not classified yet".
@@ -79,6 +81,8 @@ export interface InboxItem {
   appLink: string;
   /** Feishu message type (text, image, file, interactive, ...), absent on old stored items. */
   msgType?: string;
+  /** Per-chat monotonic message sequence, absent on old stored items. */
+  position?: number;
   dispatchedAt: number | null;
   dispatchedAgentId: string;
   triagedAt: number | null;

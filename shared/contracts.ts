@@ -40,6 +40,7 @@ export const inboxItemSchema = z.object({
   isMention: z.boolean(),
   appLink: z.string(),
   msgType: z.string().optional(),
+  position: z.number().int().nonnegative().optional(),
   dispatchedAt: z.number().nullable(),
   dispatchedAgentId: z.string(),
   triagedAt: z.number().nullable(),
