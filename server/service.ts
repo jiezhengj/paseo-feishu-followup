@@ -832,13 +832,13 @@ export class FeishuFollowupService {
     }
 
     const myOpenId = this.store.snapshot().meta.myOpenId.trim();
-    const peer =
+    const peers =
       chatType === "p2p"
-        ? messages.find(
-            (message) =>
-              message.senderId !== "" && message.senderId !== myOpenId && !message.isBot,
-          )
-        : undefined;
+        ? messages.filter((message) => message.senderId !== "" && message.senderId !== myOpenId)
+        : [];
+    // Prefer a human counterpart for the display name; when the direct chat has
+    // only a bot/app (for example a bot notification chat), fall back to it.
+    const peer = peers.find((message) => !message.isBot) ?? peers[0];
     const chatName = (chatType === "p2p" ? peer?.senderName || first?.chatName : groupName || first?.chatName) ?? "";
     const followup: FeishuFollowup = {
       id: randomUUID(),
@@ -919,7 +919,12 @@ export class FeishuFollowupService {
     const senderAgentId = (input.senderAgentId ?? "").trim();
     // A direct chat with a bot or an app never gets a human reply, so a
     // follow-up there would wake nobody and time out later.
-    if (decision.scope === "chat" && chatMode === "p2p" && (await this.isBotDirectChat(client, chatId))) {
+    if (
+      input.settings.followupFilterBots &&
+      decision.scope === "chat" &&
+      chatMode === "p2p" &&
+      (await this.isBotDirectChat(client, chatId))
+    ) {
       return { created: false, reason: "私聊对方是机器人，不建立跟进" };
     }
     // Rule A: a group bound to the sending subagent keeps that subagent as the

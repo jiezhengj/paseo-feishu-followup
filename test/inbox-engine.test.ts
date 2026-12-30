@@ -221,7 +221,7 @@ test("inbox stores new direct messages and skips follow-up owned ids", async () 
     const state = store.snapshot();
     assert.deepEqual(
       state.inboxItems.map((item) => item.messageId),
-      ["om_owned"],
+      ["om_owned", "om_bot"],
     );
     assert.equal(state.inboxItems[0]?.priority, "high");
     assert.equal(wakes.length, 0);

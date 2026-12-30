@@ -59,6 +59,7 @@ paseo reload
 | `larkCliPath` | `lark-cli` | `lark-cli` 可执行文件路径 |
 | `larkProfile` | 空 | 空表示不传 `--profile`，使用本机默认配置 |
 | `followupEnabled` | `true` | 是否启用定向跟进 |
+| `followupFilterBots` | `false` | 是否过滤机器人或应用账号发出的跟进回复消息 |
 | `followupPollIntervalSeconds` | `60` | 跟进检查间隔，15 到 3600 秒 |
 | `followupTimeoutEnabled` | `true` | 是否在长时间无回复时提醒一次 |
 | `followupTimeoutHours` | `72` | 超时时长，1 到 720 小时 |
@@ -72,7 +73,7 @@ paseo reload
 | `inboxIncludeMentions` | `true` | 是否收集群里 @我 |
 | `inboxIncludeGroupMessages` | `false` | 是否收集群里未 @我 的消息，记为低优群动态 |
 | `inboxGroupAllowlist` | `""` | 群消息白名单，群名关键词或 chat_id，逗号或换行分隔，留空表示不限制 |
-| `inboxFilterBots` | `true` | 是否过滤机器人消息 |
+| `inboxFilterBots` | `false` | 是否过滤机器人消息 |
 | `inboxRetentionDays` | `7` | 收件箱保留天数，1 到 90 天 |
 | `catchupOnStartupEnabled` | `true` | 启动时是否回捞离线期间的消息 |
 | `catchupMaxHours` | `24` | 回捞时间上限，1 到 168 小时 |

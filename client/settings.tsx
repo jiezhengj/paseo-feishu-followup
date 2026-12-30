@@ -75,6 +75,7 @@ interface FormDraft {
   followupEnabled: boolean;
   autoFollowAfterSend: boolean;
   autoFollowGroupChat: boolean;
+  followupFilterBots: boolean;
   followupPollIntervalSeconds: string;
   followupTimeoutEnabled: boolean;
   followupTimeoutHours: string;
@@ -114,6 +115,7 @@ const toDraft = (v: FeishuSettingsValues): FormDraft => ({
   followupEnabled: v.followupEnabled,
   autoFollowAfterSend: v.autoFollowAfterSend,
   autoFollowGroupChat: v.autoFollowGroupChat,
+  followupFilterBots: v.followupFilterBots,
   followupPollIntervalSeconds: String(v.followupPollIntervalSeconds),
   followupTimeoutEnabled: v.followupTimeoutEnabled,
   followupTimeoutHours: String(v.followupTimeoutHours),
@@ -159,6 +161,7 @@ function buildValues(d: FormDraft, fb: FeishuSettingsValues): FeishuSettingsValu
     followupEnabled: d.followupEnabled,
     autoFollowAfterSend: d.autoFollowAfterSend,
     autoFollowGroupChat: d.autoFollowGroupChat,
+    followupFilterBots: d.followupFilterBots,
     followupPollIntervalSeconds: parseIntBound(d.followupPollIntervalSeconds, fb.followupPollIntervalSeconds, LIMITS.followupPollIntervalSeconds),
     followupTimeoutEnabled: d.followupTimeoutEnabled,
     followupTimeoutHours: parseIntBound(d.followupTimeoutHours, fb.followupTimeoutHours, LIMITS.followupTimeoutHours),
@@ -586,6 +589,13 @@ function Form({
                   onBlur={() => flushSave()}
                   unit="秒"
                   presets={[{ label: "30 秒", value: "30" }, { label: "1 分钟", value: "60" }, { label: "2 分钟", value: "120" }, { label: "5 分钟", value: "300" }]}
+                />
+                <Hairline theme={theme} />
+                <SettingsSwitch
+                  label="过滤机器人消息"
+                  hint="开启后，跟进回复将忽略机器人或应用账号发出的消息；默认关闭"
+                  value={draft.followupFilterBots}
+                  onValueChange={(value) => updateImmediate({ followupFilterBots: value })}
                 />
                 <Hairline theme={theme} />
                 <SettingsSwitch

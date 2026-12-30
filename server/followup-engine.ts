@@ -53,6 +53,7 @@ export function selectNewReplies(
   followup: FeishuFollowup,
   myOpenId: string,
   ignoredSenderIds: ReadonlySet<string> = EMPTY_IGNORED_SENDERS,
+  filterBots = false,
 ): RawLarkMessage[] {
   const known = new Set([...followup.baselineMessageIds, ...followup.seenMessageIds]);
   const own = myOpenId.trim();
@@ -61,9 +62,9 @@ export function selectNewReplies(
     if (own !== "" && message.senderId === own) return false;
     if (!matchesFollowup(message, followup)) return false;
     if (!isConversationalMessage(message)) return false;
-    // Follow-ups wake a session for real people only: an auto-created follow-up
-    // on a bot chat would otherwise wake itself on every bot reply.
-    if (isBotMessage(message)) return false;
+    // Bot/app replies are only filtered when explicitly enabled; keeping this
+    // off allows following a direct chat with a bot or an app notification.
+    if (filterBots && isBotMessage(message)) return false;
     if (isIgnoredSender(message, ignoredSenderIds)) return false;
     return true;
   });
@@ -82,6 +83,7 @@ export function selectSilentlyIgnoredReplies(
   followup: FeishuFollowup,
   myOpenId: string,
   ignoredSenderIds: ReadonlySet<string> = EMPTY_IGNORED_SENDERS,
+  filterBots = false,
 ): RawLarkMessage[] {
   const known = new Set([...followup.baselineMessageIds, ...followup.seenMessageIds]);
   const own = myOpenId.trim();
@@ -91,7 +93,7 @@ export function selectSilentlyIgnoredReplies(
     if (!matchesFollowup(message, followup)) return false;
     return (
       !isConversationalMessage(message) ||
-      isBotMessage(message) ||
+      (filterBots && isBotMessage(message)) ||
       isIgnoredSender(message, ignoredSenderIds)
     );
   });
@@ -460,19 +462,34 @@ export class FollowupEngine {
           myOpenId,
           now,
           ignoredSenderIds,
+          settings.followupFilterBots,
         );
       }
 
       if (!handledChatGroups) {
         for (const group of chatGroups) {
           if (this.quotaBackoffUntil > now) break;
-          await this.pollSingleGroup(client, group, myOpenId, now, ignoredSenderIds);
+          await this.pollSingleGroup(
+            client,
+            group,
+            myOpenId,
+            now,
+            ignoredSenderIds,
+            settings.followupFilterBots,
+          );
         }
       }
 
       for (const group of threadGroups) {
         if (this.quotaBackoffUntil > now) break;
-        await this.pollSingleGroup(client, group, myOpenId, now, ignoredSenderIds);
+        await this.pollSingleGroup(
+          client,
+          group,
+          myOpenId,
+          now,
+          ignoredSenderIds,
+          settings.followupFilterBots,
+        );
       }
 
       await this.handleLifecycleStops(settings, now);
@@ -496,6 +513,7 @@ export class FollowupEngine {
     myOpenId: string,
     now: number,
     ignoredSenderIds: ReadonlySet<string>,
+    filterBots = false,
   ): Promise<boolean> {
     const known = new Set<string>();
     let minSince = now;
@@ -515,7 +533,7 @@ export class FollowupEngine {
         startTime,
         endTime: now,
         pageSize: 50,
-        excludeBotSender: true,
+        excludeBotSender: filterBots,
       });
     } catch (error) {
       if (isQuotaExceededError(error)) {
@@ -555,7 +573,14 @@ export class FollowupEngine {
     for (const group of groups) {
       const messages = byChatId.get(group.chatId) ?? [];
       if (messages.length === 0) continue;
-      await this.deliverGroupReplies(group.items, messages, myOpenId, now, ignoredSenderIds);
+      await this.deliverGroupReplies(
+        group.items,
+        messages,
+        myOpenId,
+        now,
+        ignoredSenderIds,
+        filterBots,
+      );
     }
     return true;
   }
@@ -566,6 +591,7 @@ export class FollowupEngine {
     myOpenId: string,
     now: number,
     ignoredSenderIds: ReadonlySet<string>,
+    filterBots = false,
   ): Promise<void> {
     const { key, chatId, threadId, items } = group;
     let minAnchor = now;
@@ -589,7 +615,7 @@ export class FollowupEngine {
       return;
     }
     this.lastCheckedByGroup.set(key, now);
-    await this.deliverGroupReplies(items, messages, myOpenId, now, ignoredSenderIds);
+    await this.deliverGroupReplies(items, messages, myOpenId, now, ignoredSenderIds, filterBots);
   }
 
   private async deliverGroupReplies(
@@ -598,6 +624,7 @@ export class FollowupEngine {
     myOpenId: string,
     now: number,
     ignoredSenderIds: ReadonlySet<string> = EMPTY_IGNORED_SENDERS,
+    filterBots = false,
   ): Promise<void> {
     for (const followup of items) {
       const latest = this.deps.store
@@ -609,9 +636,10 @@ export class FollowupEngine {
         latest,
         myOpenId,
         ignoredSenderIds,
+        filterBots,
       ).map((message) => message.messageId);
       const replies = sortMessagesChronologically(
-        selectNewReplies(messages, latest, myOpenId, ignoredSenderIds),
+        selectNewReplies(messages, latest, myOpenId, ignoredSenderIds, filterBots),
       );
       if (silentIds.length > 0) await this.markSilentlySeen(latest.id, silentIds);
       if (replies.length === 0) continue;

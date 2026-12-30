@@ -345,7 +345,7 @@ test("autoWatch degrades to chat rules when the chat lookup fails", async () => 
   }
 });
 
-test("autoWatch skips a direct chat whose counterpart is only a bot", async () => {
+test("autoWatch allows a bot-only direct chat by default and names it after the bot", async () => {
   const { service, cleanup } = await buildService(
     fakeClient({
       chatMode: "p2p",
@@ -356,6 +356,28 @@ test("autoWatch skips a direct chat whose counterpart is only a bot", async () =
   );
   try {
     const result = await service.autoWatch(autoInput());
+    assert.equal(result.created, true);
+    const saved = service.store.snapshot().followups[0];
+    assert.equal(saved?.chatName, "智能助手");
+    assert.equal(saved?.label, "智能助手");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("autoWatch skips a bot-only direct chat when followupFilterBots is on", async () => {
+  const { service, cleanup } = await buildService(
+    fakeClient({
+      chatMode: "p2p",
+      messages: [
+        message({ messageId: "om_bot", senderId: "ou_app", senderName: "智能助手", threadId: "", isBot: true }),
+      ],
+    }),
+  );
+  try {
+    const result = await service.autoWatch(
+      autoInput({ settings: settings({ followupFilterBots: true }) }),
+    );
     assert.equal(result.created, false);
     assert.equal(result.reason, "私聊对方是机器人，不建立跟进");
     assert.equal(service.store.snapshot().followups.length, 0);
@@ -364,18 +386,18 @@ test("autoWatch skips a direct chat whose counterpart is only a bot", async () =
   }
 });
 
-test("bot replies never wake a follow-up", () => {
-  const seen = selectNewReplies(
-    [
-      message({ messageId: "om_human", senderId: "ou_human", isBot: false }),
-      message({ messageId: "om_bot", senderId: "ou_bot", isBot: true }),
-    ],
-    followup({ baselineMessageIds: [], threadId: "omt_thread" }),
-    "ou_me",
-  );
-
+test("bot replies reach a follow-up by default and can be filtered by switch", () => {
+  const messages = [
+    message({ messageId: "om_human", senderId: "ou_human", isBot: false }),
+    message({ messageId: "om_bot", senderId: "ou_bot", isBot: true }),
+  ];
+  const item = followup({ baselineMessageIds: [], threadId: "omt_thread" });
   assert.deepEqual(
-    seen.map((entry) => entry.messageId),
+    selectNewReplies(messages, item, "ou_me").map((entry) => entry.messageId),
+    ["om_human", "om_bot"],
+  );
+  assert.deepEqual(
+    selectNewReplies(messages, item, "ou_me", new Set(), true).map((entry) => entry.messageId),
     ["om_human"],
   );
 });

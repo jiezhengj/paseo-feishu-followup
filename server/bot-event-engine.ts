@@ -133,6 +133,8 @@ interface PendingFollowupBatch {
 interface PendingBindingBatch {
   ids: Set<string>;
   items: InboxItem[];
+  /** Original normalized messages, kept so delivery preserves sender/bot/deleted state. */
+  messages: RawLarkMessage[];
   timers: PendingTimers;
 }
 
@@ -226,19 +228,25 @@ export class BotEventEngine {
     });
   }
 
-  private enqueueBindingItem(bindingId: string, item: InboxItem): void {
+  private enqueueBindingItem(bindingId: string, item: InboxItem, message: RawLarkMessage): void {
     let batch = this.pendingBindings.get(bindingId);
     if (!batch) {
-      batch = { ids: new Set(), items: [], timers: { debounce: null, maxWait: null } };
+      batch = {
+        ids: new Set(),
+        items: [],
+        messages: [],
+        timers: { debounce: null, maxWait: null },
+      };
       this.pendingBindings.set(bindingId, batch);
     }
     batch.ids.add(item.messageId);
     batch.items.push(item);
+    batch.messages.push(message);
     const batchRef = batch;
     this.scheduleTimers(batchRef.timers, () => {
       this.pendingBindings.delete(bindingId);
       this.clearTimers(batchRef.timers);
-      void this.deliverBindingBatch(bindingId, batchRef.items, this.now()).catch((error) =>
+      void this.deliverBindingBatch(bindingId, batchRef.items, this.now(), batchRef.messages).catch((error) =>
         this.deps.log("机器人事件合并唤醒绑定会话失败", error),
       );
     });
@@ -256,7 +264,7 @@ export class BotEventEngine {
     this.pendingBindings.clear();
     for (const [, batch] of bindings) this.clearTimers(batch.timers);
     for (const [bindingId, batch] of bindings) {
-      await this.deliverBindingBatch(bindingId, batch.items, this.now());
+      await this.deliverBindingBatch(bindingId, batch.items, this.now(), batch.messages);
     }
   }
 
@@ -376,7 +384,6 @@ export class BotEventEngine {
     }
 
     if (message.chatType !== "group") return false;
-    if (isBotMessage(message)) return false;
     const myOpenId = state.meta.myOpenId.trim();
     if (myOpenId !== "" && message.senderId === myOpenId) return false;
 
@@ -400,7 +407,13 @@ export class BotEventEngine {
       const seen = pending
         ? { ...followup, seenMessageIds: [...followup.seenMessageIds, ...pending.ids] }
         : followup;
-      const replies = selectNewReplies([message], seen, myOpenId, ignoredSenderIds);
+      const replies = selectNewReplies(
+        [message],
+        seen,
+        myOpenId,
+        ignoredSenderIds,
+        settings.followupFilterBots,
+      );
       if (replies.length === 0) continue;
       deliveredAny = true;
       if (this.coalesceDelayMs() <= 0) {
@@ -424,7 +437,7 @@ export class BotEventEngine {
           (candidate) => candidate.enabled && candidate.chatId === message.chatId,
         );
 
-    if (binding) {
+    if (binding && !(settings.inboxFilterBots && isBotMessage(message))) {
       const pending = this.pendingBindings.get(binding.id);
       if (pending?.ids.has(message.messageId)) return true;
       if (!known.has(message.messageId)) {
@@ -436,10 +449,15 @@ export class BotEventEngine {
         const item = toInboxItem(enriched, now);
         if (bindingShouldTrigger(binding, item)) {
           if (this.coalesceDelayMs() <= 0) {
-            const delivered = await this.deliverBindingBatch(binding.id, [item], now);
+            const delivered = await this.deliverBindingBatch(
+              binding.id,
+              [item],
+              now,
+              [enriched],
+            );
             return delivered || deliveredAny;
           }
-          this.enqueueBindingItem(binding.id, item);
+          this.enqueueBindingItem(binding.id, item, enriched);
           // The binding already owns this message: never add a second card,
           // not even while the debounce window is still open.
           return true;
@@ -526,8 +544,15 @@ export class BotEventEngine {
       followup,
       myOpenId,
       ignoredSenderIds,
+      settings.followupFilterBots,
     ).map((message) => message.messageId);
-    const replies = selectNewReplies(ordered, followup, myOpenId, ignoredSenderIds);
+    const replies = selectNewReplies(
+      ordered,
+      followup,
+      myOpenId,
+      ignoredSenderIds,
+      settings.followupFilterBots,
+    );
     if (silentIds.length > 0) {
       await this.deps.store.update((draft) => {
         const target = draft.followups.find((entry) => entry.id === followupId);
@@ -563,6 +588,7 @@ export class BotEventEngine {
     bindingId: string,
     items: readonly InboxItem[],
     now: number,
+    sourceMessages: readonly RawLarkMessage[] = [],
   ): Promise<boolean> {
     await this.deps.store.load();
     const snapshot = this.deps.store.snapshot();
@@ -576,24 +602,29 @@ export class BotEventEngine {
     ]);
     const fresh = items.filter((item) => !known.has(item.messageId));
     if (fresh.length === 0) return false;
+    const sourceById = new Map(sourceMessages.map((message) => [message.messageId, message]));
     const ordered = sortMessagesChronologically(
-      fresh.map((item) => ({
-        messageId: item.messageId,
-        chatId: item.chatId,
-        chatType: item.chatType,
-        chatName: item.chatName,
-        senderId: item.senderId,
-        senderName: item.senderName,
-        senderType: "user",
-        isBot: false,
-        content: item.content,
-        msgType: item.msgType || "text",
-        createTime: item.createTime,
-        threadId: item.threadId,
-        deleted: false,
-        appLink: item.appLink,
-        ...(item.position !== undefined ? { position: item.position } : {}),
-      })),
+      fresh.map((item) => {
+        const source = sourceById.get(item.messageId);
+        return {
+          messageId: item.messageId,
+          chatId: item.chatId,
+          chatType: item.chatType,
+          chatName: item.chatName,
+          senderId: source?.senderId ?? item.senderId,
+          senderName: source?.senderName ?? item.senderName,
+          senderType: source?.senderType ?? "user",
+          isBot: source?.isBot ?? false,
+          content: source?.content ?? item.content,
+          msgType: source?.msgType || item.msgType || "text",
+          createTime: source?.createTime ?? item.createTime,
+          threadId: item.threadId,
+          deleted: source?.deleted ?? false,
+          appLink: item.appLink,
+          ...(item.position !== undefined ? { position: item.position } : {}),
+          ...(source?.mentionedMe !== undefined ? { mentionedMe: source.mentionedMe } : {}),
+        };
+      }),
     ).map((message) => fresh.find((item) => item.messageId === message.messageId) ?? fresh[0]);
     try {
       await this.deps.wake(binding.targetAgentId, buildBindingBatchWakePrompt(ordered, binding));

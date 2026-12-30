@@ -19,6 +19,8 @@ export const feishuSettingsSchema = z.object({
   autoFollowAfterSend: z.boolean().default(true),
   // 普通群内发消息时是否跟进整个群；话题群始终只跟进对应话题
   autoFollowGroupChat: z.boolean().default(true),
+  // 跟进回复是否忽略机器人/应用账号发出的消息（默认放行）
+  followupFilterBots: z.boolean().default(false),
   followupPollIntervalSeconds: z.number().int().min(15).max(3600).default(60),
   followupTimeoutEnabled: z.boolean().default(true),
   followupTimeoutHours: z.number().int().min(1).max(720).default(72),
@@ -35,7 +37,7 @@ export const feishuSettingsSchema = z.object({
   inboxIncludeMentions: z.boolean().default(true),
   inboxIncludeGroupMessages: z.boolean().default(false),
   inboxGroupAllowlist: z.string().default(""),
-  inboxFilterBots: z.boolean().default(true),
+  inboxFilterBots: z.boolean().default(false),
   // 额外忽略的发送者 open_id 列表（逗号/分号/换行/空白分隔）
   ignoredSenderIds: z.string().default(""),
   inboxRetentionDays: z.number().int().min(1).max(90).default(7),

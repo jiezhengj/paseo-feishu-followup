@@ -295,14 +295,18 @@ test("thread follow-ups read the thread endpoint instead of the chat listing", a
   }
 });
 
-test("selectNewReplies skips bot replies so auto follow-ups cannot loop", () => {
+test("selectNewReplies includes bot replies by default and filters them when enabled", () => {
   const messages = [
     message({ messageId: "om_human", isBot: false }),
     message({ messageId: "om_bot", isBot: true }),
   ];
-  const seen = selectNewReplies(messages, followup({ baselineMessageIds: [] }), "ou_me");
+  const item = followup({ baselineMessageIds: [] });
   assert.deepEqual(
-    seen.map((entry) => entry.messageId),
+    selectNewReplies(messages, item, "ou_me").map((entry) => entry.messageId),
+    ["om_human", "om_bot"],
+  );
+  assert.deepEqual(
+    selectNewReplies(messages, item, "ou_me", new Set(), true).map((entry) => entry.messageId),
     ["om_human"],
   );
 });
